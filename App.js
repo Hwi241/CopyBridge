@@ -713,6 +713,22 @@ const loadKeyboardShortcutSettings = useCallback(async () => {
     }
   };
 
+  const copyDiagnosticLogs = async () => {
+    const nativeModule = getNativeModule();
+
+    if (typeof nativeModule?.copyDiagnosticLogs !== 'function') {
+      Alert.alert('복사 불가', 'Android APK에서 사용할 수 있습니다.');
+      return;
+    }
+
+    try {
+      await nativeModule.copyDiagnosticLogs();
+      Alert.alert('복사 완료', '최근 핵심 진단 로그를 복사했습니다.');
+    } catch (error) {
+      Alert.alert('복사 실패', '복사할 핵심 로그가 없습니다.');
+    }
+  };
+
   const clearDebugLogs = async () => {
     const nativeModule = getNativeModule();
     if (!nativeModule || typeof nativeModule.clearDebugLogs !== 'function') {
@@ -1317,11 +1333,23 @@ const loadKeyboardShortcutSettings = useCallback(async () => {
 
           <View style={styles.logBox}>
             <Text style={styles.logText}>
-              {debugLogs.trim() ? debugLogs : '아직 \uae30\ub85d\ub41c \ub85c\uadf8\uac00 \uc5c6\uc2b5\ub2c8\ub2e4.'}
+              {debugLogs.trim()
+                ? (debugLogs.length > 16000
+                    ? `…(화면에는 최근 로그만 표시됩니다. 전체 로그 복사를 사용하세요.)\n${debugLogs.slice(-16000)}`
+                    : debugLogs)
+                : '아직 \uae30\ub85d\ub41c \ub85c\uadf8\uac00 \uc5c6\uc2b5\ub2c8\ub2e4.'}
             </Text>
           </View>
 
           <View style={styles.logActions}>
+            <TouchableOpacity
+              style={styles.logActionButton}
+              activeOpacity={0.8}
+              onPress={copyDiagnosticLogs}
+            >
+              <Text style={styles.logActionButtonText}>핵심 로그 복사</Text>
+            </TouchableOpacity>
+
             <TouchableOpacity
               style={styles.logActionButton}
               activeOpacity={0.8}

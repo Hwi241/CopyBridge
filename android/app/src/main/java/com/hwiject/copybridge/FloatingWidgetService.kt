@@ -129,6 +129,7 @@ class FloatingWidgetService : Service() {
   private var widgetSize = WidgetSize.SMALL
   private var autoSendEnabled = false
   private var autoExchangeEnabled = false
+  private var autoRunMonitorEnabled = false
   private var replyCopyModeString: String = "FULL"
   private var gptOutputModeString: String = "FULL"
   private var isCollapsed: Boolean
@@ -272,6 +273,10 @@ class FloatingWidgetService : Service() {
     widgetSize = WidgetSize.entries.firstOrNull { it.label == savedSizeLabel } ?: WidgetSize.SMALL
     autoSendEnabled = prefs.getBoolean(KEY_AUTO_SEND_ENABLED, false)
     autoExchangeEnabled = prefs.getBoolean(KEY_AUTO_EXCHANGE_ENABLED, false)
+    autoRunMonitorEnabled = prefs.getBoolean(
+      KEY_AUTO_RUN_MONITOR_ENABLED,
+      false
+    )
     replyCopyModeString = prefs.getString(KEY_REPLY_COPY_MODE, "FULL") ?: "FULL"
     gptOutputModeString = when (prefs.getString(KEY_GPT_OUTPUT_MODE, "FULL")) {
       "CODE" -> "CODE"
@@ -291,6 +296,10 @@ class FloatingWidgetService : Service() {
       .putString(KEY_WIDGET_SIZE, widgetSize.label)
       .putBoolean(KEY_AUTO_SEND_ENABLED, autoSendEnabled)
       .putBoolean(KEY_AUTO_EXCHANGE_ENABLED, autoExchangeEnabled)
+      .putBoolean(
+        KEY_AUTO_RUN_MONITOR_ENABLED,
+        autoRunMonitorEnabled
+      )
       .putString(KEY_REPLY_COPY_MODE, replyCopyModeString)
       .putString(KEY_GPT_OUTPUT_MODE, gptOutputModeString)
       .putBoolean(collapsedPreferenceKey(), isCollapsed)
@@ -904,6 +913,39 @@ class FloatingWidgetService : Service() {
     Toast.makeText(this, "위젯 크기: ${widgetSize.label}", Toast.LENGTH_SHORT).show()
   }
 
+  private fun toggleAutoRunMonitor() {
+    autoRunMonitorEnabled = !autoRunMonitorEnabled
+
+    saveWidgetPreferences()
+
+    appendDebugLog(
+      "AUTO_RUN",
+      if (autoRunMonitorEnabled) {
+        "MONITOR_ENABLED"
+      } else {
+        "MONITOR_DISABLED"
+      }
+    )
+
+    if (
+      autoRunMonitorEnabled &&
+      (!autoSendEnabled || !autoExchangeEnabled)
+    ) {
+      Toast.makeText(
+        this,
+        "자동 감시에는 전송과 답변 자동 주고받기 설정이 모두 필요합니다.",
+        Toast.LENGTH_LONG
+      ).show()
+    }
+
+    if (!autoRunMonitorEnabled) {
+      CopyBridgeAccessibilityService
+        .stopAutoRunCycleFromWidget(this)
+    }
+
+    refreshAllVisiblePanels()
+  }
+
   private fun createWidgetView(): View {
     val ownerPanel = activePanel
     val (gptBusy, telegramTyping, bridgeStatusText) = loadBridgeStatusForWidget()
@@ -1011,6 +1053,16 @@ class FloatingWidgetService : Service() {
         view.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
         withPanel(ownerPanel) {
           autoSendEnabled = !autoSendEnabled
+          if (
+            !autoSendEnabled &&
+            preferences?.getBoolean(
+              "auto_run_cycle_armed",
+              false
+            ) == true
+          ) {
+            CopyBridgeAccessibilityService
+              .stopAutoRunCycleFromWidget(this@FloatingWidgetService)
+          }
           saveWidgetPreferences()
           refreshAllVisiblePanels()
         }
@@ -1031,8 +1083,29 @@ class FloatingWidgetService : Service() {
         CopyBridgeAccessibilityService.cancelCurrentAutoExchange(this)
       }
       autoExchangeEnabled = !autoExchangeEnabled
+      if (
+        !autoExchangeEnabled &&
+        preferences?.getBoolean(
+          "auto_run_cycle_armed",
+          false
+        ) == true
+      ) {
+        CopyBridgeAccessibilityService
+          .stopAutoRunCycleFromWidget(this)
+      }
       saveWidgetPreferences()
       refreshAllVisiblePanels()
+    }
+
+    val autoRunMonitorButton = createDarkButton(
+      if (autoRunMonitorEnabled) {
+        "/run 자동 감시: 켬"
+      } else {
+        "/run 자동 감시: 끔"
+      },
+      size.buttonTextSize
+    ) {
+      toggleAutoRunMonitor()
     }
 
     val gptButton = createWhiteButton("GPT로 보내기", size.buttonTextSize) {
@@ -1046,10 +1119,15 @@ class FloatingWidgetService : Service() {
     apiBalanceTextView = apiBalanceBox
     updateApiBalanceBoxText()
 
-    val tgButton = createTelegramBlueButton(roundTripTelegramButtonLabel(roundTrip), size.buttonTextSize) {
+    val tgButton = createTelegramBlueButton(cycleTelegramButtonLabel(roundTrip), size.buttonTextSize) {
       if (!acceptPanelAction("GPT_TO_TG")) return@createTelegramBlueButton
       appendDebugLog("WIDGET", "tap 텔레그램으로 보내기 gptMode=$gptOutputModeString autoSend=$autoSendEnabled autoExchange=$autoExchangeEnabled")
-      if (autoExchangeEnabled && !autoSendEnabled && roundTrip.phase == CopyBridgeAccessibilityService.ROUND_TRIP_PHASE_IDLE) {
+      val cycleArmed = preferences?.getBoolean(
+        "auto_run_cycle_armed",
+        false
+      ) == true
+
+      if (!cycleArmed && autoExchangeEnabled && !autoSendEnabled && roundTrip.phase == CopyBridgeAccessibilityService.ROUND_TRIP_PHASE_IDLE) {
         Toast.makeText(
           this,
           "답변 자동 주고받기는 '전송: 켬' 상태에서 사용할 수 있습니다.",
@@ -1073,6 +1151,13 @@ class FloatingWidgetService : Service() {
     panel.addView(gptOutputButton, LinearLayout.LayoutParams(size.contentWidth, size.toggleHeight).apply { bottomMargin = 10 })
     panel.addView(autoExchangeButton, LinearLayout.LayoutParams(size.contentWidth, size.toggleHeight).apply { bottomMargin = 10 })
     panel.addView(autoSendButton, LinearLayout.LayoutParams(size.contentWidth, size.toggleHeight))
+    panel.addView(
+      autoRunMonitorButton,
+      LinearLayout.LayoutParams(
+        size.contentWidth,
+        size.toggleHeight
+      )
+    )
     panel.addView(createBridgeStatusTextView(bridgeStatusText))
 
     panel.alpha = widgetOpacity
@@ -1150,10 +1235,15 @@ class FloatingWidgetService : Service() {
       runTelegramToGptSmart("ss")
     }
 
-    val tgButton = createTelegramBlueButton(roundTripTelegramButtonLabel(roundTrip, compact = true), 22f) {
+    val tgButton = createTelegramBlueButton(cycleTelegramButtonLabel(roundTrip, compact = true), 22f) {
       if (!acceptPanelAction("GPT_TO_TG")) return@createTelegramBlueButton
       appendDebugLog("WIDGET", "tap SS T gptMode=$gptOutputModeString autoSend=$autoSendEnabled autoExchange=$autoExchangeEnabled")
-      if (autoExchangeEnabled && !autoSendEnabled && roundTrip.phase == CopyBridgeAccessibilityService.ROUND_TRIP_PHASE_IDLE) {
+      val cycleArmed = preferences?.getBoolean(
+        "auto_run_cycle_armed",
+        false
+      ) == true
+
+      if (!cycleArmed && autoExchangeEnabled && !autoSendEnabled && roundTrip.phase == CopyBridgeAccessibilityService.ROUND_TRIP_PHASE_IDLE) {
         Toast.makeText(
           this,
           "답변 자동 주고받기는 '전송: 켬' 상태에서 사용할 수 있습니다.",
@@ -1167,6 +1257,17 @@ class FloatingWidgetService : Service() {
           autoExchangeEnabled
         )
       }
+    }
+
+    val compactAutoRunButton = createDarkButton(
+      if (autoRunMonitorEnabled) {
+        "RUN: 켬"
+      } else {
+        "RUN: 끔"
+      },
+      size.buttonTextSize
+    ) {
+      toggleAutoRunMonitor()
     }
 
     panel.addView(
@@ -1184,6 +1285,15 @@ class FloatingWidgetService : Service() {
     panel.addView(
       tgButton,
       LinearLayout.LayoutParams(size.contentWidth, size.buttonHeight).apply { bottomMargin = 6 }
+    )
+    panel.addView(
+      compactAutoRunButton,
+      LinearLayout.LayoutParams(
+        size.contentWidth,
+        size.toggleHeight
+      ).apply {
+        bottomMargin = 6
+      }
     )
     panel.addView(
       createBridgeStatusTextView(bridgeStatusText),
@@ -1204,7 +1314,7 @@ class FloatingWidgetService : Service() {
     val entries = oldLogs.split("\n---\n").filter { it.isNotBlank() }.toMutableList()
     val time = android.text.format.DateFormat.format("HH:mm:ss", System.currentTimeMillis()).toString()
     entries.add("[$time][$category] $message")
-    val trimmed = entries.takeLast(500).joinToString("\n---\n")
+    val trimmed = entries.takeLast(1000).joinToString("\n---\n")
     prefs.edit().putString("logs", trimmed).apply()
   }
 
@@ -1813,6 +1923,38 @@ class FloatingWidgetService : Service() {
   private fun shortJobId(jobId: String): String =
     jobId.substringBefore("-").ifBlank { "작업" }
 
+  private fun cycleTelegramButtonLabel(
+    state: CopyBridgeAccessibilityService.Companion.RoundTripUiState,
+    compact: Boolean = false
+  ): String {
+    val armed = preferences?.getBoolean(
+      "auto_run_cycle_armed",
+      false
+    ) == true
+
+    if (!armed) {
+      return roundTripTelegramButtonLabel(
+        state,
+        compact
+      )
+    }
+
+    val scanning = preferences?.getBoolean(
+      "auto_run_cycle_scanning",
+      false
+    ) == true
+
+    return if (
+      scanning &&
+      state.phase ==
+      CopyBridgeAccessibilityService.ROUND_TRIP_PHASE_IDLE
+    ) {
+      "감지"
+    } else {
+      "대기"
+    }
+  }
+
   private fun roundTripTelegramButtonLabel(
     state: CopyBridgeAccessibilityService.Companion.RoundTripUiState,
     compact: Boolean = false
@@ -2040,6 +2182,8 @@ class FloatingWidgetService : Service() {
     private const val KEY_WIDGET_SIZE = "widget_size"
     private const val KEY_AUTO_SEND_ENABLED = "auto_send_enabled"
     private const val KEY_AUTO_EXCHANGE_ENABLED = "auto_exchange_enabled"
+    private const val KEY_AUTO_RUN_MONITOR_ENABLED =
+      "auto_run_monitor_enabled"
     private const val KEY_REPLY_COPY_MODE = "reply_copy_mode"
     private const val KEY_GPT_OUTPUT_MODE = "gpt_output_mode"
     private const val KEY_WIDGET_COLLAPSED = "widget_collapsed"

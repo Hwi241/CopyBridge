@@ -278,10 +278,53 @@ class CopyBridgeNativeModule(
   }
 
   @ReactMethod
+  fun copyDiagnosticLogs(promise: Promise) {
+    try {
+      val prefs = reactContext.getSharedPreferences(
+        "copybridge_debug_logs",
+        Context.MODE_PRIVATE
+      )
+
+      val logs = prefs.getString("diagnostic_logs", "").orEmpty()
+      val entries = logs
+        .split("\n---\n")
+        .filter { it.isNotBlank() }
+
+      if (entries.isEmpty()) {
+        promise.reject(
+          "NO_DIAGNOSTIC_LOGS",
+          "핵심 진단 로그가 없습니다."
+        )
+        return
+      }
+
+      val selected = entries.takeLast(200)
+      val output =
+        "[CopyBridge 핵심 로그 / 최근 ${selected.size}개 / 보존 ${entries.size}개]\n" +
+selected.joinToString("\n---\n")
+
+      val clipboard = reactContext.getSystemService(
+        Context.CLIPBOARD_SERVICE
+      ) as ClipboardManager
+
+      clipboard.setPrimaryClip(
+        ClipData.newPlainText(
+          "CopyBridge Diagnostic Logs",
+          output
+        )
+      )
+
+      promise.resolve(true)
+    } catch (error: Exception) {
+      promise.reject("COPY_DIAGNOSTIC_LOGS_FAILED", error)
+    }
+  }
+
+  @ReactMethod
   fun clearDebugLogs(promise: Promise) {
     try {
       val prefs = reactContext.getSharedPreferences("copybridge_debug_logs", Context.MODE_PRIVATE)
-      prefs.edit().remove("logs").apply()
+      prefs.edit().remove("logs").remove("diagnostic_logs").apply()
       Toast.makeText(reactContext, "CopyBridge 로그를 비웠습니다.", Toast.LENGTH_SHORT).show()
       promise.resolve(true)
     } catch (error: Exception) {

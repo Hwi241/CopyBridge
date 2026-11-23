@@ -20,6 +20,32 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
   private val bridgeStatusMonitorHandler = android.os.Handler(android.os.Looper.getMainLooper())
   private var bridgeStatusMonitorRunning = false
   private var lastBridgeMonitorGptBusy: Boolean? = null
+  private var lastAutoRunProbeKey: String? = null
+  private var lastAutoRunObservedDigest: String? = null
+  private var lastAutoRunObservedSinceMs: Long = 0L
+  private var autoRunLastBusy: Boolean? = null
+  private var autoRunGenerationActive = false
+  private var autoRunGenerationComplete = false
+  private var autoRunGenerationStartedAtMs = 0L
+  private var autoRunGenerationBaselineDigest: String? = null
+  private var autoRunLastSeenCodeDigest: String? = null
+  private var autoRunReadyCandidateDigest: String? = null
+  private var lastAutoRunFreshnessLogKey: String? = null
+  private var lastAutoRunPreflightLogKey: String? = null
+  private var lastAutoRunDispatchOutcomeKey: String? = null
+  private var lastAutoRunPairVisibilityKey: String? = null
+  private var autoRunCycleBaselineSignature: String? = null
+  private var autoRunCycleBaselineBody: String? = null
+
+  private data class PendingAutoRunGptDelivery(
+    val expectedText: String,
+    val createdAtMs: Long,
+    val requestId: String,
+    val onSendResult: ((TgToGptSendResult) -> Unit)?
+  )
+
+  private var pendingAutoRunGptDelivery:
+    PendingAutoRunGptDelivery? = null
   private var lastBridgeMonitorTelegramTyping: Boolean? = null
   private var lastBridgeMonitorGptTextSignature: String? = null
   private var lastBridgeMonitorGptTextChangedAtMs: Long = 0L
@@ -39,6 +65,7 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
     }
   }
 
+  private var lastAutoRunScanTraceAtMs = 0L
   private var lastPackageName: String? = null
   private var lastYouTubeSkipSourceScanAtMs = 0L
   private var lastYouTubeSkipFullScanAtMs = 0L
@@ -89,7 +116,8 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
     val relaySentAtMs: Long = 0L,
     val telegramCollectorReadyAtMs: Long = 0L,
     val telegramFallbackAllowed: Boolean = false,
-    val relayRetryableFailureCount: Int = 0
+    val relayRetryableFailureCount: Int = 0,
+    val autoRun: Boolean = false
   )
 
   private data class RoundTripBoundarySnapshot(
@@ -223,6 +251,10 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
       relayRetryableFailureCount = prefs.getInt(
         ROUND_TRIP_KEY_RELAY_RETRYABLE_FAILURE_COUNT,
         0
+      ),
+      autoRun = prefs.getBoolean(
+        ROUND_TRIP_KEY_AUTO_RUN,
+        false
       )
     )
   }
@@ -265,6 +297,10 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
         ROUND_TRIP_KEY_RELAY_RETRYABLE_FAILURE_COUNT,
         state.relayRetryableFailureCount
       )
+      .putBoolean(
+        ROUND_TRIP_KEY_AUTO_RUN,
+        state.autoRun
+      )
       .apply()
     if (refreshWidget) {
       try {
@@ -288,6 +324,8 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
     roundTripRelayLastFailure = ""
     roundTripJobBaseline = null
     roundTripJobBaselineCreatedAtMs = 0L
+    pendingAutoRunGptDelivery = null
+    lastAutoRunPairVisibilityKey = null
     stopRoundTripResumeLoop()
     if (showToast) Toast.makeText(this, "자동 주고받기를 취소했습니다.", Toast.LENGTH_SHORT).show()
   }
@@ -652,12 +690,1110 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
     }
   }
 
+  private fun resetAutoRunObservedCandidate() {
+    lastAutoRunObservedDigest = null
+    lastAutoRunObservedSinceMs = 0L
+    autoRunReadyCandidateDigest = null
+  }
+
+  private fun logAutoRunProbeOnce(
+    key: String,
+    message: String
+  ) {
+    if (lastAutoRunProbeKey == key) return
+    lastAutoRunProbeKey = key
+    appendDebugLog("AUTO_RUN", message)
+  }
+
+  private fun autoRunBodyDigest(text: String): String {
+    val bytes = java.security.MessageDigest
+      .getInstance("SHA-256")
+      .digest(text.toByteArray(Charsets.UTF_8))
+
+    return bytes.joinToString("") {
+      "%02x".format(it.toInt() and 0xff)
+    }
+  }
+
+  private fun autoRunCyclePrefs() =
+    getSharedPreferences(
+      "copybridge_floating_widget",
+      MODE_PRIVATE
+    )
+
+  private fun isAutoRunCycleArmed(): Boolean =
+    autoRunCyclePrefs().getBoolean(
+      "auto_run_cycle_armed",
+      false
+    )
+
+  private fun isAutoRunCycleScanning(): Boolean =
+    isAutoRunCycleArmed() &&
+      autoRunCyclePrefs().getBoolean(
+        "auto_run_cycle_scanning",
+        false
+      ) &&
+      autoRunCyclePrefs().getBoolean(
+        "auto_run_monitor_enabled",
+        false
+      )
+
+  private fun setAutoRunCycleFlags(
+    armed: Boolean,
+    scanning: Boolean
+  ) {
+    autoRunCyclePrefs().edit()
+      .putBoolean("auto_run_cycle_armed", armed)
+      .putBoolean("auto_run_cycle_scanning", scanning)
+      .commit()
+
+    try {
+      startService(
+        Intent(this, FloatingWidgetService::class.java).apply {
+          action = FloatingWidgetService.ACTION_REFRESH_WIDGET
+        }
+      )
+    } catch (_: Exception) {}
+  }
+
+  private fun resetAutoRunCycleGeneration() {
+    autoRunLastBusy = null
+    autoRunGenerationActive = false
+    autoRunGenerationComplete = false
+    autoRunGenerationStartedAtMs = 0L
+    autoRunGenerationBaselineDigest = null
+    autoRunReadyCandidateDigest = null
+    resetAutoRunObservedCandidate()
+  }
+
+  private fun startAutoRunCycleFromWidget(
+    context: Context,
+    mode: String,
+    autoSend: Boolean,
+    autoExchange: Boolean
+  ): Boolean {
+    if (
+      !autoSend ||
+      !autoExchange ||
+      loadRoundTripState().phase != ROUND_TRIP_PHASE_IDLE ||
+      getAiRoots().isEmpty() ||
+      getTelegramRoots().isEmpty()
+    ) {
+      Toast.makeText(
+        context,
+        "두 앱과 자동 전송 설정을 확인하세요.",
+        Toast.LENGTH_SHORT
+      ).show()
+      return false
+    }
+
+    autoRunCycleBaselineSignature =
+      lastBridgeMonitorGptTextSignature
+
+    autoRunCycleBaselineBody =
+      extractAutoRunCandidateBody(getAiRoots())
+
+    resetAutoRunCycleGeneration()
+    setAutoRunCycleFlags(true, false)
+
+    val started = requestGptToTelegramWithReservation(
+      context,
+      mode,
+      true,
+      true
+    )
+
+    if (!started) {
+      setAutoRunCycleFlags(false, false)
+    }
+
+    return started
+  }
+
+  private fun stopAutoRunCycleFromWidget(): Boolean {
+    if (!isAutoRunCycleArmed()) return true
+
+    setAutoRunCycleFlags(false, false)
+    resetAutoRunCycleGeneration()
+
+    autoRunCycleBaselineSignature = null
+    autoRunCycleBaselineBody = null
+
+    if (
+      loadRoundTripState().phase != ROUND_TRIP_PHASE_IDLE
+    ) {
+      cancelRoundTrip(
+        "autoRunCycleStopped",
+        false
+      )
+    }
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "CYCLE_STOPPED"
+    )
+
+    return true
+  }
+
+  private fun resumeAutoRunDetectionAfterReport() {
+    if (!isAutoRunCycleArmed()) return
+
+    autoRunCycleBaselineSignature =
+      lastBridgeMonitorGptTextSignature
+
+    autoRunCycleBaselineBody =
+      extractAutoRunCandidateBody(getAiRoots())
+
+    resetAutoRunCycleGeneration()
+    autoRunGenerationBaselineDigest =
+      autoRunLastSeenCodeDigest
+
+    setAutoRunCycleFlags(true, true)
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "CYCLE_DETECTING"
+    )
+  }
+
+  private fun observeAutoRunReplyCycle() {
+    if (!isAutoRunCycleScanning()) {
+      return
+    }
+
+    val prefs = getSharedPreferences(
+      "copybridge_floating_widget",
+      MODE_PRIVATE
+    )
+
+    val enabled =
+      prefs.getBoolean("auto_run_monitor_enabled", false) &&
+        prefs.getBoolean("auto_send_enabled", false) &&
+        prefs.getBoolean("auto_exchange_enabled", false)
+
+    if (!enabled || !isAutoRunPairVisibleNow()) {
+      autoRunLastBusy = null
+      autoRunGenerationActive = false
+      autoRunGenerationComplete = false
+      autoRunGenerationStartedAtMs = 0L
+      autoRunGenerationBaselineDigest = null
+      autoRunReadyCandidateDigest = null
+      return
+    }
+
+    val currentBusy = lastBridgeMonitorGptBusy == true
+    val previousBusy = autoRunLastBusy
+
+    autoRunLastBusy = currentBusy
+
+    if (
+      (previousBusy == false || previousBusy == null) &&
+      currentBusy
+    ) {
+      autoRunGenerationActive = true
+      autoRunGenerationComplete = false
+      autoRunGenerationStartedAtMs =
+        android.os.SystemClock.uptimeMillis()
+      autoRunGenerationBaselineDigest =
+        autoRunLastSeenCodeDigest
+      autoRunReadyCandidateDigest = null
+      lastAutoRunFreshnessLogKey = null
+      lastAutoRunPreflightLogKey = null
+
+      appendDebugLog(
+        "AUTO_RUN",
+        "NEW_GPT_RESPONSE_STARTED"
+      )
+      return
+    }
+
+    if (
+      previousBusy == true &&
+      !currentBusy &&
+      autoRunGenerationActive
+    ) {
+      autoRunGenerationComplete = true
+      appendDebugLog(
+        "AUTO_RUN",
+        "NEW_GPT_RESPONSE_COMPLETED"
+      )
+    }
+
+  }
+
+  private fun maybeCompleteAutoRunWithoutBusyEdge() {
+    if (
+      !isAutoRunCycleScanning() ||
+      autoRunGenerationActive ||
+      lastBridgeMonitorGptBusy == true
+    ) return
+
+    val baseline =
+      autoRunCycleBaselineSignature.orEmpty()
+
+    val current =
+      lastBridgeMonitorGptTextSignature.orEmpty()
+
+    if (
+      current.isBlank() ||
+      current == baseline
+    ) return
+
+    val roots = getAiRoots()
+
+    if (
+      roots.isEmpty() ||
+      !(
+        hasBottomGptCompletionActionRowForDecision(roots) ||
+        run {
+          val stableWithoutActionRow =
+            !hasExactShortGptBusyNodeForDecision(roots) &&
+              lastBridgeMonitorGptTextChangedAtMs > 0L &&
+              System.currentTimeMillis() -
+                lastBridgeMonitorGptTextChangedAtMs >= 5000L
+
+          if (stableWithoutActionRow) {
+            appendDebugLog(
+              "AUTO_RUN",
+              "AUTO_RUN_STABLE_NO_ACTION_ROW"
+            )
+          }
+          stableWithoutActionRow
+        }
+      )
+    ) return
+
+    autoRunGenerationActive = true
+    autoRunGenerationComplete = true
+    autoRunGenerationStartedAtMs =
+      android.os.SystemClock.uptimeMillis()
+
+    autoRunGenerationBaselineDigest =
+      autoRunLastSeenCodeDigest
+
+    resetAutoRunObservedCandidate()
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "NEW_GPT_RESPONSE_COMPLETED source=signatureFallback"
+    )
+  }
+
+  private fun inspectAutoRunFreshCandidate(
+    digest: String,
+    latestPosition: String,
+    stableSinceMs: Long
+  ) {
+    val result = when {
+      !autoRunGenerationActive ->
+        "WAIT_NEW_GPT_RESPONSE"
+
+      !autoRunGenerationComplete ->
+        "WAIT_GPT_RESPONSE_COMPLETE"
+
+      autoRunGenerationStartedAtMs <= 0L ||
+        stableSinceMs < autoRunGenerationStartedAtMs ->
+        "CANDIDATE_NOT_NEW"
+
+      digest == autoRunGenerationBaselineDigest ->
+        "CANDIDATE_SAME_AS_PREVIOUS"
+
+      latestPosition != "LATEST_POSITION_CANDIDATE" ->
+        "CANDIDATE_OWNERSHIP_UNCONFIRMED"
+
+      else ->
+        "FRESH_RUN_CANDIDATE"
+    }
+
+    autoRunReadyCandidateDigest =
+      if (result == "FRESH_RUN_CANDIDATE") {
+        digest
+      } else {
+        null
+      }
+
+    val freshnessKey = listOf(
+      result,
+      digest,
+      latestPosition,
+      autoRunGenerationStartedAtMs.toString()
+    ).joinToString("|")
+
+    if (lastAutoRunFreshnessLogKey != freshnessKey) {
+      lastAutoRunFreshnessLogKey = freshnessKey
+
+      appendDebugLog(
+        "AUTO_RUN",
+        "FRESHNESS result=$result " +
+          "digest=${digest.take(12)} " +
+          "latestPosition=$latestPosition"
+      )
+    }
+  }
+
+  private fun readAutoRunAttemptHistory(): List<String>? {
+    val raw = getSharedPreferences(
+      AUTO_RUN_DISPATCH_PREFS,
+      MODE_PRIVATE
+    ).getString(
+      AUTO_RUN_ATTEMPT_HISTORY_KEY,
+      "[]"
+    ) ?: return null
+
+    return try {
+      val array = JSONArray(raw)
+      val values = mutableListOf<String>()
+
+      for (index in 0 until array.length()) {
+        val value = array.optString(index, "")
+
+        if (!AUTO_RUN_DIGEST_REGEX.matches(value)) {
+          return null
+        }
+
+        values.add(value)
+      }
+
+      values.distinct()
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun autoRunDispatchHistoryStatus(
+    digest: String
+  ): String {
+    if (!AUTO_RUN_DIGEST_REGEX.matches(digest)) {
+      return "INVALID_DIGEST"
+    }
+
+    val history =
+      readAutoRunAttemptHistory()
+        ?: return "HISTORY_UNREADABLE"
+
+    return if (digest in history) {
+      "ALREADY_ATTEMPTED"
+    } else {
+      "AVAILABLE"
+    }
+  }
+
+  private fun reserveAutoRunDispatchAttempt(
+    digest: String
+  ): Boolean {
+
+    val preflightTelegramEdit =
+      findEditableNodeFromRoots(getTelegramRoots())
+
+    if (preflightTelegramEdit == null) {
+      appendDebugLog(
+        "AUTO_RUN",
+        "DISPATCH_WAIT_INPUT_EMPTY reason=editMissing"
+      )
+      return false
+    }
+
+    if (isTelegramEditActuallyFilled(preflightTelegramEdit)) {
+      appendDebugLog(
+        "AUTO_RUN",
+        "DISPATCH_WAIT_INPUT_EMPTY reason=draftPresent " +
+          "chars=${preflightTelegramEdit.text?.length ?: -1}"
+      )
+      return false
+    }
+
+    if (!isAutoRunCycleScanning()) {
+      return false
+    }
+
+    if (
+      android.os.Looper.myLooper() !=
+      android.os.Looper.getMainLooper()
+    ) {
+      return false
+    }
+
+    if (autoRunDispatchHistoryStatus(digest) != "AVAILABLE") {
+      return false
+    }
+
+    val settings = getSharedPreferences(
+      "copybridge_floating_widget",
+      MODE_PRIVATE
+    )
+
+    if (
+      !settings.getBoolean("auto_run_monitor_enabled", false) ||
+      !settings.getBoolean("auto_send_enabled", false) ||
+      !settings.getBoolean("auto_exchange_enabled", false)
+    ) {
+      return false
+    }
+
+    if (!isAutoRunPairVisibleNow()) {
+      return false
+    }
+
+    if (
+      !autoRunGenerationActive ||
+      !autoRunGenerationComplete ||
+      autoRunGenerationStartedAtMs <= 0L ||
+      autoRunReadyCandidateDigest != digest ||
+      lastAutoRunObservedDigest != digest ||
+      lastAutoRunObservedSinceMs <
+        autoRunGenerationStartedAtMs ||
+      android.os.SystemClock.uptimeMillis() -
+        lastAutoRunObservedSinceMs < 2500L ||
+      lastBridgeMonitorGptBusy == true
+    ) {
+      return false
+    }
+
+    if (
+      loadRoundTripState().phase != ROUND_TRIP_PHASE_IDLE ||
+      pendingGptToTelegram != null
+    ) {
+      return false
+    }
+
+    val roots = collectGptMonitorRoots()
+
+    if (
+      roots.isEmpty() ||
+      hasExactShortGptBusyNodeForDecision(roots)
+    ) {
+      return false
+    }
+
+    val body = try {
+      extractAutoRunCandidateBody(roots)?.trim()
+    } catch (_: Exception) {
+      null
+    } ?: return false
+
+    val lines = body
+      .lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() }
+      .toList()
+
+    if (
+      lines.firstOrNull() != "/run" ||
+      lines.lastOrNull() != "실행해"
+    ) {
+      return false
+    }
+
+    val currentDigest = try {
+      autoRunBodyDigest(body)
+    } catch (_: Exception) {
+      return false
+    }
+
+    if (currentDigest != digest) {
+      return false
+    }
+
+    val candidates =
+      mutableListOf<CopyButtonCandidate>()
+
+    try {
+      roots.forEach { root ->
+        collectGptCopyButtonCandidates(
+          root,
+          candidates
+        )
+      }
+    } catch (_: Exception) {
+      return false
+    }
+
+    if (
+      assessAutoRunLatestCodePosition(candidates) !=
+      "LATEST_POSITION_CANDIDATE"
+    ) {
+      return false
+    }
+
+    val history =
+      readAutoRunAttemptHistory() ?: return false
+
+    if (digest in history) {
+      return false
+    }
+
+    val updated = (
+      history + digest
+    ).distinct().takeLast(
+      AUTO_RUN_ATTEMPT_HISTORY_LIMIT
+    )
+
+    val array = JSONArray()
+    updated.forEach { array.put(it) }
+
+    return getSharedPreferences(
+      AUTO_RUN_DISPATCH_PREFS,
+      MODE_PRIVATE
+    ).edit()
+      .putString(
+        AUTO_RUN_ATTEMPT_HISTORY_KEY,
+        array.toString()
+      )
+      .commit()
+  }
+
+  private fun diagnoseAutoRunDispatchReadiness(): String {
+    val expectedDigest =
+      autoRunReadyCandidateDigest ?: run {
+        lastAutoRunPreflightLogKey = null
+        return "NO_CANDIDATE"
+      }
+
+    val prefs = getSharedPreferences(
+      "copybridge_floating_widget",
+      MODE_PRIVATE
+    )
+
+    val monitorEnabled = prefs.getBoolean(
+      "auto_run_monitor_enabled",
+      false
+    )
+
+    val autoSendEnabled = prefs.getBoolean(
+      "auto_send_enabled",
+      false
+    )
+
+    val autoExchangeEnabled = prefs.getBoolean(
+      "auto_exchange_enabled",
+      false
+    )
+
+    val historyStatus =
+      autoRunDispatchHistoryStatus(expectedDigest)
+
+    val result = when {
+      !monitorEnabled ->
+        "MONITOR_OFF"
+
+      !autoSendEnabled || !autoExchangeEnabled ->
+        "AUTO_SETTINGS_OFF"
+
+      !isAutoRunPairVisibleNow() ->
+        "PAIR_NOT_VISIBLE"
+
+      !autoRunGenerationActive ||
+        !autoRunGenerationComplete ->
+        "GENERATION_NOT_COMPLETE"
+
+      lastBridgeMonitorGptBusy == true ->
+        "GPT_BUSY"
+
+      loadRoundTripState().phase !=
+        ROUND_TRIP_PHASE_IDLE ||
+        pendingGptToTelegram != null ->
+        "ROUND_TRIP_BUSY"
+
+      historyStatus != "AVAILABLE" ->
+        "DISPATCH_$historyStatus"
+
+      else -> {
+        val roots = collectGptMonitorRoots()
+
+        if (roots.isEmpty()) {
+          "GPT_ROOT_MISSING"
+        } else {
+          try {
+            val body =
+              extractAutoRunCandidateBody(roots)
+                ?.trim()
+
+            if (body.isNullOrBlank()) {
+              "CODE_BODY_UNREADABLE"
+            } else {
+              val lines = body
+                .lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+
+              val formatValid =
+                lines.firstOrNull() == "/run" &&
+                  lines.lastOrNull() == "실행해"
+
+              val currentDigest =
+                autoRunBodyDigest(body)
+
+              val candidates =
+                mutableListOf<CopyButtonCandidate>()
+
+              roots.forEach { root ->
+                collectGptCopyButtonCandidates(
+                  root,
+                  candidates
+                )
+              }
+
+              val latestPosition =
+                assessAutoRunLatestCodePosition(
+                  candidates
+                )
+
+              when {
+                !formatValid ->
+                  "RUN_FORMAT_CHANGED"
+
+                currentDigest != expectedDigest ->
+                  "CODE_DIGEST_MISMATCH"
+
+                latestPosition !=
+                  "LATEST_POSITION_CANDIDATE" ->
+                  "LATEST_OWNERSHIP_UNCONFIRMED"
+
+                else ->
+                  "DRY_RUN_READY"
+              }
+            }
+          } catch (_: Exception) {
+            "CODE_RECHECK_ERROR"
+          }
+        }
+      }
+    }
+
+    val logKey = listOf(
+      expectedDigest,
+      autoRunGenerationStartedAtMs.toString(),
+      result
+    ).joinToString("|")
+
+    if (logKey == lastAutoRunPreflightLogKey) {
+      return result
+    }
+
+    lastAutoRunPreflightLogKey = logKey
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "PREFLIGHT result=$result " +
+        "digest=${expectedDigest.take(12)}"
+    )
+
+    return result
+  }
+
+  private fun logAutoRunDispatchOutcomeOnce(
+    key: String,
+    message: String
+  ) {
+    if (lastAutoRunDispatchOutcomeKey == key) {
+      return
+    }
+
+    lastAutoRunDispatchOutcomeKey = key
+
+    appendDebugLog(
+      "AUTO_RUN",
+      message
+    )
+  }
+
+  private fun dispatchReadyAutoRun() {
+    if (!isAutoRunCycleScanning()) {
+      return
+    }
+
+    val digest =
+      autoRunReadyCandidateDigest ?: return
+
+    if (!reserveAutoRunDispatchAttempt(digest)) {
+      logAutoRunDispatchOutcomeOnce(
+        "RESERVE_REJECTED|$digest",
+        "DISPATCH result=RESERVE_REJECTED " +
+          "digest=${digest.take(12)}"
+      )
+      return
+    }
+
+    autoRunReadyCandidateDigest = null
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "DISPATCH_ATTEMPT_RESERVED " +
+        "digest=${digest.take(12)}"
+    )
+
+    val started = try {
+      requestGptToTelegramWithReservation(
+        context = this,
+        gptOutputMode = "CODE",
+        autoSend = true,
+        autoExchange = true,
+        expectedAutoRunDigest = digest
+      )
+    } catch (error: Exception) {
+      appendDebugLog(
+        "AUTO_RUN",
+        "DISPATCH_EXCEPTION " +
+          "type=${error::class.java.simpleName}"
+      )
+
+      if (
+        loadRoundTripState().phase ==
+          ROUND_TRIP_PHASE_GPT_TO_TG_SENDING &&
+        loadRoundTripState().autoRun
+      ) {
+        onRoundTripTelegramSendFailed(
+          "autoRunDispatchException"
+        )
+      }
+
+      false
+    }
+
+    logAutoRunDispatchOutcomeOnce(
+      "STARTED|$digest|$started",
+      "DISPATCH result=" +
+        if (started) {
+          "TRANSFER_SCHEDULED"
+        } else {
+          "TRANSFER_NOT_STARTED"
+        } +
+        " digest=${digest.take(12)}"
+    )
+  }
+
+  private fun isAutoRunPairVisibleNow(): Boolean {
+    val windows = getInteractiveWindowsAcrossAllDisplays()
+
+    fun visibleApplicationWindow(
+      window: android.view.accessibility.AccessibilityWindowInfo
+    ): Boolean {
+      if (
+        window.type !=
+        android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION
+      ) {
+        return false
+      }
+
+      val root = try {
+        window.root
+      } catch (_: Exception) {
+        null
+      } ?: return false
+
+      val bounds = Rect()
+
+      try {
+        window.getBoundsInScreen(bounds)
+        if (bounds.isEmpty || !root.isVisibleToUser) {
+          return false
+        }
+      } catch (_: Exception) {
+        return false
+      }
+
+      for (other in windows) {
+        if (
+          other === window ||
+          other.type !=
+          android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION ||
+          other.displayId != window.displayId ||
+          other.layer <= window.layer
+        ) {
+          continue
+        }
+
+        val otherBounds = Rect()
+
+        try {
+          other.getBoundsInScreen(otherBounds)
+          if (
+            !otherBounds.isEmpty &&
+            otherBounds.contains(bounds)
+          ) {
+            return false
+          }
+        } catch (_: Exception) {
+        }
+      }
+
+      return true
+    }
+
+    var gptVisible = false
+    var telegramVisible = false
+
+    for (window in windows) {
+      if (!visibleApplicationWindow(window)) continue
+
+      val packageName = try {
+        window.root?.packageName
+          ?.toString()
+          ?.lowercase(java.util.Locale.ROOT)
+          .orEmpty()
+      } catch (_: Exception) {
+        ""
+      }
+
+      if (packageName == "com.openai.chatgpt") {
+        gptVisible = true
+      }
+
+      if (
+        packageName == "org.telegram.messenger" ||
+        packageName.startsWith("org.telegram.messenger.")
+      ) {
+        telegramVisible = true
+      }
+    }
+
+    return gptVisible && telegramVisible
+  }
+
+  private fun assessAutoRunLatestCodePosition(
+    candidates: List<CopyButtonCandidate>
+  ): String {
+    if (!isAutoRunCycleScanning()) {
+      return "CYCLE_NOT_SCANNING"
+    }
+
+    if (!autoRunGenerationActive) {
+      return "GENERATION_NOT_ACTIVE"
+    }
+
+    if (!autoRunGenerationComplete) {
+      return "GENERATION_NOT_COMPLETE"
+    }
+
+    val code = findBestGptCopyButtonForPaste(
+      "CODE",
+      candidates
+    ) ?: return "NO_CODE_COPY_BUTTON"
+
+    return if (code.isCodeCopy) {
+      "LATEST_POSITION_CANDIDATE"
+    } else {
+      "NO_CODE_COPY_BUTTON"
+    }
+  }
+
+  private fun inspectRunCodeForDiagnostics() {
+    val autoRunEnabled = getSharedPreferences(
+      "copybridge_floating_widget",
+      MODE_PRIVATE
+    ).getBoolean(
+      "auto_run_monitor_enabled",
+      false
+    )
+
+    if (!autoRunEnabled) {
+      resetAutoRunObservedCandidate()
+
+      logAutoRunProbeOnce(
+        "MONITOR_DISABLED",
+        "PROBE_WAIT reason=monitorDisabled"
+      )
+
+      return
+    }
+
+    if (!isAutoRunPairVisibleNow()) {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "PAIR_NOT_VISIBLE",
+        "PROBE_WAIT reason=pairNotVisible"
+      )
+      return
+    }
+
+    val gptRoots = collectGptMonitorRoots()
+    val telegramRoots = collectTelegramMonitorRoots()
+
+    if (gptRoots.isEmpty() || telegramRoots.isEmpty()) {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "WAIT_PAIR",
+        "PROBE_WAIT reason=missingAppRoot"
+      )
+      return
+    }
+
+    val gptBusy =
+      lastBridgeMonitorGptBusy == true ||
+        hasExactShortGptBusyNodeForDecision(gptRoots)
+
+    if (gptBusy) {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "WAIT_GPT_WRITING",
+        "PROBE_WAIT reason=gptWriting"
+      )
+      return
+    }
+
+    val candidates = mutableListOf<CopyButtonCandidate>()
+
+    try {
+      gptRoots.forEach { root ->
+        collectGptCopyButtonCandidates(root, candidates)
+      }
+    } catch (_: Exception) {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "CODE_SCAN_ERROR",
+        "PROBE_BLOCKED reason=codeScanError"
+      )
+      return
+    }
+
+    val codeCopyCount = candidates.count { it.isCodeCopy }
+
+    if (codeCopyCount == 0) {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "NO_CODE_COPY_BUTTON",
+        "PROBE result=NO_CODE_COPY_BUTTON"
+      )
+      return
+    }
+
+    val latestPosition = assessAutoRunLatestCodePosition(
+      candidates
+    )
+
+    val codeBody = try {
+      extractAutoRunCandidateBody(gptRoots)
+    } catch (_: Exception) {
+      null
+    }
+
+    if (codeBody.isNullOrBlank()) {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "CODE_BODY_UNREADABLE|$latestPosition",
+        "PROBE result=CODE_BODY_UNREADABLE " +
+          "codeCopyCount=$codeCopyCount " +
+          "latestPosition=$latestPosition"
+      )
+      return
+    }
+
+    val normalizedBody = codeBody.trim()
+
+    autoRunLastSeenCodeDigest = try {
+      autoRunBodyDigest(normalizedBody)
+    } catch (_: Exception) {
+      null
+    }
+
+    val lines = normalizedBody
+      .lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() }
+      .toList()
+
+    val firstLine = lines.firstOrNull()
+    val lastLine = lines.lastOrNull()
+
+    if (firstLine != "/run") {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "NOT_RUN|$latestPosition",
+        "PROBE result=NOT_RUN " +
+          "chars=${normalizedBody.length} " +
+          "latestPosition=$latestPosition"
+      )
+      return
+    }
+
+    if (lastLine != "실행해") {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "RUN_END_MISSING|$latestPosition",
+        "PROBE result=RUN_END_MISSING " +
+          "chars=${normalizedBody.length} " +
+          "latestPosition=$latestPosition"
+      )
+      return
+    }
+
+    val digest = try {
+      autoRunBodyDigest(normalizedBody)
+    } catch (_: Exception) {
+      resetAutoRunObservedCandidate()
+      logAutoRunProbeOnce(
+        "DIGEST_ERROR",
+        "PROBE_BLOCKED reason=digestError"
+      )
+      return
+    }
+
+    val nowMs = android.os.SystemClock.uptimeMillis()
+
+    if (lastAutoRunObservedDigest != digest) {
+      lastAutoRunObservedDigest = digest
+      lastAutoRunObservedSinceMs = nowMs
+    }
+
+    val stableMs = nowMs - lastAutoRunObservedSinceMs
+    val stable = stableMs >= 2500L
+
+    val latestPositionCandidate =
+      latestPosition == "LATEST_POSITION_CANDIDATE"
+
+    val result = when {
+      !stable ->
+        "RUN_CANDIDATE_STABILIZING"
+
+      latestPositionCandidate ->
+        "RUN_FORMAT_STABLE_CANDIDATE"
+
+      else ->
+        "RUN_FORMAT_STABLE_OWNERSHIP_UNCONFIRMED"
+    }
+
+    val diagnosticKey = listOf(
+      result,
+      digest,
+      latestPosition
+    ).joinToString("|")
+
+    logAutoRunProbeOnce(
+      diagnosticKey,
+      "PROBE result=$result " +
+        "chars=${normalizedBody.length} " +
+        "lines=${lines.size} " +
+        "codeCopyCount=$codeCopyCount " +
+        "digest=${digest.take(12)} " +
+        "stableMs=$stableMs " +
+        "latestPosition=$latestPosition"
+    )
+
+    if (stable) {
+      inspectAutoRunFreshCandidate(
+        digest = digest,
+        latestPosition = latestPosition,
+        stableSinceMs = lastAutoRunObservedSinceMs
+      )
+    }
+  }
+
   private fun runBridgeMonitorStatusTick() {
+    inspectRunCodeForDiagnostics()
     val roots = collectBridgeMonitorRoots()
 
     if (roots.isEmpty()) {
       if (false) { appendDebugLog("WIDGET", "BRIDGE_MONITOR_TICK roots=0 skipped=true") }
+      observeAutoRunReplyCycle()
+      maybeCompleteAutoRunWithoutBusyEdge()
+      val autoRunPreflightResult =
+        diagnoseAutoRunDispatchReadiness()
 
+      if (autoRunPreflightResult == "DRY_RUN_READY") {
+        dispatchReadyAutoRun()
+      }
       return
     }
 
@@ -800,6 +1936,28 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
       }
     }
 
+    val autoRunTickNow =
+      android.os.SystemClock.uptimeMillis()
+
+    if (
+      autoRunCyclePrefs().getBoolean(
+        "auto_run_monitor_enabled", false
+      ) &&
+      autoRunTickNow - lastAutoRunScanTraceAtMs >= 5000L
+    ) {
+      lastAutoRunScanTraceAtMs = autoRunTickNow
+
+      appendDebugLog(
+        "AUTO_RUN",
+        "AUTO_RUN_SCAN_TICK " +
+          "armed=${isAutoRunCycleArmed()} " +
+          "scanning=${isAutoRunCycleScanning()} " +
+          "phase=${loadRoundTripState().phase} " +
+          "gptRoots=${gptRootsForMonitor.size} " +
+          "signatureChanged=${autoRunCycleBaselineSignature != lastBridgeMonitorGptTextSignature}"
+      )
+    }
+
     val previousTelegramTyping = lastBridgeMonitorTelegramTyping ?: false
 
     val changed = lastBridgeMonitorGptBusy == null || lastBridgeMonitorTelegramTyping == null ||
@@ -811,14 +1969,38 @@ class CopyBridgeAccessibilityService : AccessibilityService() {
     if (changed) {
       lastBridgeMonitorTelegramTyping = telegramTyping
       saveBridgeStatusForWidget(gptBusy = lastBridgeMonitorGptBusy, telegramTyping = telegramTyping)
-    }  }
+    }
 
-override fun onServiceConnected() {
+    observeAutoRunReplyCycle()
+    maybeCompleteAutoRunWithoutBusyEdge()
+    val autoRunPreflightResult =
+      diagnoseAutoRunDispatchReadiness()
+
+    if (autoRunPreflightResult == "DRY_RUN_READY") {
+      dispatchReadyAutoRun()
+    }
+  }
+
+  override fun onServiceConnected() {
     startBridgeStatusMonitor()
 
     super.onServiceConnected()
     activeService = this
     restorePendingRoundTripIfNeeded()
+
+    if (
+      isAutoRunCycleArmed() &&
+      loadRoundTripState().phase == ROUND_TRIP_PHASE_IDLE &&
+      !isAutoRunCycleScanning()
+    ) {
+      setAutoRunCycleFlags(false, false)
+      resetAutoRunCycleGeneration()
+      appendDebugLog(
+        "AUTO_RUN",
+        "CYCLE_DISARMED reason=serviceRestartIdle"
+      )
+    }
+
     Toast.makeText(this, "CopyBridge 접근성 서비스가 연결되었습니다.", Toast.LENGTH_SHORT).show()
   }
 
@@ -1147,6 +2329,8 @@ override fun onServiceConnected() {
     roundTripRelayLastAttemptAtMs = 0L
     roundTripRelayLastFailure = ""
     codeGestureInFlight = false
+    pendingAutoRunGptDelivery = null
+    lastAutoRunPairVisibilityKey = null
 
     if (activeService === this) {
       activeService = null
@@ -1170,6 +2354,43 @@ override fun onServiceConnected() {
 
     val trimmed = entries.takeLast(MAX_DEBUG_LOG_ENTRIES).joinToString("\n---\n")
     prefs.edit().putString(DEBUG_LOG_KEY, trimmed).apply()
+
+    val diagnostic = when (category) {
+      "AUTO_RUN" -> true
+      "ROUND_TRIP" ->
+        message.startsWith("CLEAR ") ||
+        message.startsWith("RELAY_REPORT_VERIFIED") ||
+        message.startsWith("GPT_DELIVERY") ||
+        message.startsWith("REQUEST_ID")
+      "GPT→TG" ->
+        message.startsWith("AUTO_SEND_") ||
+        message.startsWith("CODE_DIRECT_INPUT") ||
+        message.startsWith("CODE_DIRECT_EXTRACT") ||
+        message.startsWith("CODE_SEND_BLOCKED")
+      "TG→GPT" ->
+        message.startsWith("SEND_VERIFY") ||
+        message.startsWith("TG_TO_GPT_SEND_METHOD") ||
+        message.startsWith("TG_TO_GPT_INPUT_DONE")
+      else -> false
+    }
+
+    if (diagnostic) {
+      val previous = prefs.getString("diagnostic_logs", "").orEmpty()
+      val history = previous
+        .split("\n---\n")
+        .filter { it.isNotBlank() }
+        .takeLast(899)
+        .toMutableList()
+
+      history.add("[$time][$category] ${message.take(500)}")
+
+      prefs.edit()
+        .putString(
+          "diagnostic_logs",
+          history.joinToString("\n---\n")
+        )
+        .apply()
+    }
   }
 
   private fun compactLogPreview(text: String): String {
@@ -1306,6 +2527,386 @@ override fun onServiceConnected() {
     scheduleAutoSendAfterPaste(mode, editableNode)
   }
 
+  private fun canContinueAutoRunTelegramSend(): Boolean {
+    val prefs = getSharedPreferences(
+      "copybridge_floating_widget",
+      MODE_PRIVATE
+    )
+
+    if (
+      !prefs.getBoolean("auto_run_monitor_enabled", false) ||
+      !prefs.getBoolean("auto_send_enabled", false) ||
+      !prefs.getBoolean("auto_exchange_enabled", false)
+    ) {
+      return false
+    }
+
+    if (!isAutoRunPairVisibleNow()) return false
+
+    val state = loadRoundTripState()
+
+    return (
+      state.phase == ROUND_TRIP_PHASE_GPT_TO_TG_SENDING &&
+        state.autoSend &&
+        state.autoExchange &&
+        state.autoRun
+    )
+  }
+
+  private fun isAutoRunSendSessionCurrent(
+    expectedCreatedAtMs: Long,
+    expectedRequestId: String
+  ): Boolean {
+    if (
+      expectedCreatedAtMs <= 0L ||
+      expectedRequestId.isBlank()
+    ) {
+      return false
+    }
+
+    val state = loadRoundTripState()
+
+    return (
+      state.phase ==
+        ROUND_TRIP_PHASE_GPT_TO_TG_SENDING &&
+        state.autoRun &&
+        state.autoSend &&
+        state.autoExchange &&
+        state.createdAtMs == expectedCreatedAtMs &&
+        state.requestId == expectedRequestId
+    )
+  }
+
+  private fun canClickVerifiedAutoRunTelegramSend(
+    expectedDigest: String,
+    edit: AccessibilityNodeInfo
+  ): Boolean {
+    if (!canContinueAutoRunTelegramSend()) {
+      return false
+    }
+
+    val text = try {
+      edit.text?.toString()?.trim().orEmpty()
+    } catch (_: Exception) {
+      return false
+    }
+
+    if (text.isBlank()) return false
+
+    val actualDigest = try {
+      autoRunBodyDigest(text)
+    } catch (_: Exception) {
+      return false
+    }
+
+    return actualDigest == expectedDigest
+  }
+
+  private fun normalizeTelegramAutoRunVerifyText(
+    value: String
+  ): String {
+    return value
+      .replace("\r\n", "\n")
+      .replace('\r', '\n')
+      .trimEnd()
+  }
+
+  private fun findVerifiedTelegramAutoRunEdit(
+    expectedText: String,
+    roots: List<AccessibilityNodeInfo>
+  ): AccessibilityNodeInfo? {
+    val expected =
+      normalizeTelegramAutoRunVerifyText(expectedText)
+
+    val candidates = mutableListOf<AccessibilityNodeInfo>()
+
+    roots.forEach { root ->
+      if (isTelegramPackage(root.packageName?.toString().orEmpty())) {
+        collectEditableNodes(root, candidates)
+      }
+    }
+
+    return candidates.firstOrNull { node ->
+      try {
+        node.refresh()
+        node.isEnabled &&
+          node.isVisibleToUser &&
+          isTelegramPackage(
+            node.packageName?.toString().orEmpty()
+          ) &&
+          normalizeTelegramAutoRunVerifyText(
+            node.text?.toString().orEmpty()
+          ) == expected
+      } catch (_: Exception) {
+        false
+      }
+    }
+  }
+
+  private fun scheduleDeferredTelegramAutoRunVerification(
+    body: String,
+    expectedDigest: String,
+    failureReason: String
+  ): Boolean {
+    val initial = loadRoundTripState()
+
+    if (
+      initial.phase != ROUND_TRIP_PHASE_GPT_TO_TG_SENDING ||
+      !initial.autoSend ||
+      !initial.autoExchange ||
+      initial.createdAtMs <= 0L ||
+      initial.requestId.isBlank() ||
+      autoRunDispatchHistoryStatus(expectedDigest) !=
+        "ALREADY_ATTEMPTED"
+    ) {
+      appendDebugLog(
+        "AUTO_RUN",
+        "INPUT_VERIFY_DEFER_REJECTED reason=sessionMismatch"
+      )
+      return false
+    }
+
+    val expectedCreatedAtMs = initial.createdAtMs
+    val expectedRequestId = initial.requestId
+    val delays = longArrayOf(250L, 450L, 650L, 900L)
+    val handler = Handler(Looper.getMainLooper())
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "INPUT_VERIFY_DEFERRED reason=$failureReason chars=${body.length}"
+    )
+
+    fun verifyLater(index: Int) {
+      handler.postDelayed({
+        val current = loadRoundTripState()
+
+        val sameSession =
+          current.phase == ROUND_TRIP_PHASE_GPT_TO_TG_SENDING &&
+          current.autoSend &&
+          current.autoExchange &&
+          current.createdAtMs == expectedCreatedAtMs &&
+          current.requestId == expectedRequestId &&
+          autoRunDispatchHistoryStatus(expectedDigest) ==
+            "ALREADY_ATTEMPTED"
+
+        if (!sameSession) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "INPUT_VERIFY_CANCELLED reason=sessionChanged"
+          )
+          return@postDelayed
+        }
+
+        val roots = getTelegramRoots()
+        val verifiedEdit = findVerifiedTelegramAutoRunEdit(
+          body, roots
+        )
+
+        if (verifiedEdit != null) {
+          appendDebugLog(
+            "AUTO_RUN",
+"TRANSFER_INPUT_VERIFIED source=deferred attempt=${index + 1} chars=${body.length}"
+          )
+
+          scheduleAutoSendAfterPaste(
+            "GPT→TG",
+            verifiedEdit,
+            expectedAutoRunDigest = expectedDigest,
+            expectedAutoRunCreatedAtMs = expectedCreatedAtMs,
+            expectedAutoRunRequestId = expectedRequestId,
+            expectedAutoRunText = body
+          )
+        } else if (index < delays.lastIndex) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "INPUT_VERIFY_RETRY attempt=${index + 1} roots=${roots.size}"
+          )
+          verifyLater(index + 1)
+        } else {
+          appendDebugLog(
+            "AUTO_RUN",
+            "TRANSFER_BLOCKED reason=telegramInputVerifyTimeout attempts=${delays.size}"
+          )
+          onRoundTripTelegramSendFailed(
+            "telegramInputVerifyTimeout"
+          )
+        }
+      }, delays[index])
+    }
+
+    verifyLater(0)
+    return true
+  }
+
+  private fun transferVerifiedAutoRunToTelegram(
+    expectedDigest: String
+  ): Boolean {
+    fun blocked(reason: String): Boolean {
+      appendDebugLog(
+        "AUTO_RUN",
+        "TRANSFER_BLOCKED reason=$reason " +
+          "digest=${expectedDigest.take(12)}"
+      )
+      return false
+    }
+
+    if (
+      autoRunDispatchHistoryStatus(expectedDigest) !=
+        "ALREADY_ATTEMPTED"
+    ) {
+      return blocked("attemptNotReserved")
+    }
+
+    if (!canContinueAutoRunTelegramSend()) {
+      return blocked("autoRunConditionsChanged")
+    }
+
+    val roots = collectGptMonitorRoots()
+
+    if (
+      roots.isEmpty() ||
+      lastBridgeMonitorGptBusy == true ||
+      hasExactShortGptBusyNodeForDecision(roots)
+    ) {
+      return blocked("gptUnavailableOrBusy")
+    }
+
+    val body = try {
+      extractAutoRunCandidateBody(roots)?.trim()
+    } catch (_: Exception) {
+      null
+    } ?: return blocked("codeBodyUnreadable")
+
+    val lines = body
+      .lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() }
+      .toList()
+
+    if (
+      lines.firstOrNull() != "/run" ||
+      lines.lastOrNull() != "실행해"
+    ) {
+      return blocked("runFormatInvalid")
+    }
+
+    if (body.length < MIN_CODE_SEND_TEXT_LENGTH) {
+      return blocked("codeTooShort")
+    }
+
+    val actualDigest = try {
+      autoRunBodyDigest(body)
+    } catch (_: Exception) {
+      return blocked("digestCalculationFailed")
+    }
+
+    if (actualDigest != expectedDigest) {
+      return blocked("codeDigestMismatch")
+    }
+
+    val candidates =
+      mutableListOf<CopyButtonCandidate>()
+
+    try {
+      roots.forEach { root ->
+        collectGptCopyButtonCandidates(
+          root,
+          candidates
+        )
+      }
+    } catch (_: Exception) {
+      return blocked("codePositionScanFailed")
+    }
+
+    if (
+      assessAutoRunLatestCodePosition(candidates) !=
+      "LATEST_POSITION_CANDIDATE"
+    ) {
+      return blocked("latestOwnershipUnconfirmed")
+    }
+
+    val tgEdit = findEditableNodeFromRoots(
+      getTelegramRoots()
+    ) ?: return blocked("telegramInputMissing")
+
+    val existingText = try {
+      tgEdit.text?.toString().orEmpty()
+    } catch (_: Exception) {
+      return blocked("telegramInputUnreadable")
+    }
+
+    if (isTelegramEditActuallyFilled(tgEdit)) {
+      return blocked("telegramInputNotEmpty")
+    }
+
+    if (!canContinueAutoRunTelegramSend()) {
+      return blocked("conditionsChangedBeforeInput")
+    }
+
+    val setOk = try {
+      setTextToNode(tgEdit, body)
+    } catch (_: Exception) {
+      false
+    }
+
+    if (!setOk) {
+      return blocked("telegramInputFailed")
+    }
+
+    val refreshedEdit = findEditableNodeFromRoots(
+      getTelegramRoots()
+    ) ?: return if (
+        scheduleDeferredTelegramAutoRunVerification(
+          body, expectedDigest, "telegramInputVerifyMissing"
+        )
+      ) true else blocked("telegramInputVerifyMissing")
+
+    val confirmed = try {
+      normalizeTelegramAutoRunVerifyText(refreshedEdit.text?.toString().orEmpty()) == normalizeTelegramAutoRunVerifyText(body)
+    } catch (_: Exception) {
+      false
+    }
+
+    if (!confirmed) {
+      return if (
+        scheduleDeferredTelegramAutoRunVerification(
+          body, expectedDigest, "telegramInputVerifyFailed"
+        )
+      ) true else blocked("telegramInputVerifyFailed")
+    }
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "TRANSFER_INPUT_VERIFIED " +
+        "digest=${expectedDigest.take(12)} " +
+        "chars=${body.length}"
+    )
+
+    val autoRunSession = loadRoundTripState()
+
+    if (
+      !isAutoRunSendSessionCurrent(
+        autoRunSession.createdAtMs,
+        autoRunSession.requestId
+      )
+    ) {
+      return blocked("autoRunSessionInvalid")
+    }
+
+    scheduleAutoSendAfterPaste(
+      "GPT→TG",
+      refreshedEdit,
+      expectedAutoRunDigest = expectedDigest,
+      expectedAutoRunCreatedAtMs =
+        autoRunSession.createdAtMs,
+      expectedAutoRunRequestId =
+        autoRunSession.requestId,
+        expectedAutoRunText = body
+      )
+
+    return true
+  }
+
   private fun prepareRoundTripRequestIdBeforeSend(
     tgEdit: AccessibilityNodeInfo
   ): Boolean {
@@ -1350,49 +2951,264 @@ override fun onServiceConnected() {
       tgEdit.text?.toString() == prepared
   }
 
+  private fun logTelegramAutoSendPostcheck(attempt: Int) {
+    Handler(Looper.getMainLooper()).postDelayed({
+      val edit = findEditableNodeFromRoots(getTelegramRoots())
+      val filled = edit?.let { isTelegramEditActuallyFilled(it) }
+
+      appendDebugLog(
+        "GPT→TG",
+        "AUTO_SEND_POSTCHECK attempt=$attempt composerFilled=$filled"
+      )
+    }, 700L)
+  }
+
   private fun scheduleAutoSendAfterPaste(
     mode: String,
-    editableNode: AccessibilityNodeInfo
-  ) {
+    editableNode: AccessibilityNodeInfo,
+    expectedAutoRunDigest: String? = null,
+    expectedAutoRunCreatedAtMs: Long? = null,
+    expectedAutoRunRequestId: String? = null,
+    expectedAutoRunText: String? = null
+) {
+    val initialAutoRunSession =
+      if (expectedAutoRunDigest == null) {
+        loadRoundTripState().takeIf {
+          it.autoRun &&
+            it.phase == ROUND_TRIP_PHASE_GPT_TO_TG_SENDING
+        }?.let {
+          it.createdAtMs to it.requestId
+        }
+      } else {
+        null
+      }
+
+    fun initialCycleStillValid(): Boolean {
+      val identity =
+        initialAutoRunSession ?: return true
+
+      val current = loadRoundTripState()
+
+      return (
+        isAutoRunCycleArmed() &&
+          current.autoRun &&
+          current.phase ==
+            ROUND_TRIP_PHASE_GPT_TO_TG_SENDING &&
+          current.createdAtMs == identity.first &&
+          current.requestId == identity.second
+      )
+    }
+
     Handler(Looper.getMainLooper()).postDelayed({
+      if (!initialCycleStillValid()) {
+        return@postDelayed
+      }
+
+      if (expectedAutoRunDigest != null) {
+        val sessionValid =
+          expectedAutoRunCreatedAtMs != null &&
+            expectedAutoRunRequestId != null &&
+            isAutoRunSendSessionCurrent(
+              expectedAutoRunCreatedAtMs,
+              expectedAutoRunRequestId
+            )
+
+        if (!sessionValid) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "SEND_BLOCKED reason=staleSessionBeforePrepare"
+          )
+          return@postDelayed
+        }
+      }
+
       val firstRoots = getTelegramRoots()
-      val firstEdit = findEditableNodeFromRoots(firstRoots) ?: editableNode
+      val firstEdit = if (expectedAutoRunText == null) {
+        findEditableNodeFromRoots(firstRoots) ?: editableNode
+      } else {
+        val verified = findVerifiedTelegramAutoRunEdit(
+          expectedAutoRunText,
+          firstRoots
+        )
+
+        if (verified == null) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "TRANSFER_BLOCKED reason=inputChangedBeforeClick"
+          )
+          onRoundTripTelegramSendFailed(
+            "inputChangedBeforeClick"
+          )
+          return@postDelayed
+        }
+
+        verified
+      }
+
+      if (expectedAutoRunDigest != null) {
+        val freshEdit = findEditableNodeFromRoots(
+          firstRoots
+        )
+
+        if (
+          freshEdit == null ||
+          !canClickVerifiedAutoRunTelegramSend(
+            expectedAutoRunDigest,
+            freshEdit
+          )
+        ) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "SEND_BLOCKED reason=preClickVerificationFailed " +
+              "digest=${expectedAutoRunDigest.take(12)}"
+          )
+
+          onRoundTripTelegramSendFailed(
+            "autoRunPreClickVerificationFailed"
+          )
+          return@postDelayed
+        }
+      }
 
       if (!prepareRoundTripRequestIdBeforeSend(firstEdit)) {
         Log.w(
           TAG,
           "ROUND_TRIP_REQUEST_ID_PREPARE_FAILED"
         )
+
+        if (expectedAutoRunDigest != null) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "SEND_BLOCKED reason=requestIdPrepareFailed"
+          )
+
+          onRoundTripTelegramSendFailed(
+            "autoRunRequestIdPrepareFailed"
+          )
+        }
+
         return@postDelayed
       }
 
+      if (expectedAutoRunDigest != null) {
+        val sessionValid =
+          expectedAutoRunCreatedAtMs != null &&
+            expectedAutoRunRequestId != null &&
+            isAutoRunSendSessionCurrent(
+              expectedAutoRunCreatedAtMs,
+              expectedAutoRunRequestId
+            )
+
+        if (!sessionValid) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "SEND_BLOCKED reason=staleSessionBeforeClick"
+          )
+          return@postDelayed
+        }
+
+        if (!canContinueAutoRunTelegramSend()) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "SEND_BLOCKED reason=conditionsChangedBeforeClick"
+          )
+
+          onRoundTripTelegramSendFailed(
+            "autoRunConditionsChangedBeforeClick"
+          )
+          return@postDelayed
+        }
+      }
+
       val firstSent = clickTelegramSendButtonSafely(firstRoots, firstEdit)
+      appendDebugLog(
+        "GPT→TG",
+        "AUTO_SEND_TRY attempt=1 clicked=$firstSent roots=" + firstRoots.size
+      )
 
       if (firstSent) {
+        logTelegramAutoSendPostcheck(1)
         Toast.makeText(this, "AI → TG 붙여넣기 완료: $mode + 전송", Toast.LENGTH_SHORT).show()
         onRoundTripTelegramSendSucceeded()
         hideTelegramKeyboardAfterSendSafely("firstSent")
         return@postDelayed
       }
 
+      if (expectedAutoRunDigest != null) {
+        appendDebugLog(
+          "AUTO_RUN",
+          "SEND_UNCONFIRMED noAutomaticRetry=true " +
+            "digest=${expectedAutoRunDigest.take(12)}"
+        )
+
+        onRoundTripTelegramSendFailed(
+          "autoRunFirstSendUnconfirmed"
+        )
+
+        return@postDelayed
+      }
+
       Handler(Looper.getMainLooper()).postDelayed({
+        if (!initialCycleStillValid()) {
+          return@postDelayed
+        }
+
         val secondRoots = getTelegramRoots()
         val secondEdit = findEditableNodeFromRoots(secondRoots) ?: firstEdit
         val secondSent = clickTelegramSendButtonSafely(secondRoots, secondEdit)
+        appendDebugLog(
+          "GPT→TG",
+          "AUTO_SEND_TRY attempt=2 clicked=$secondSent roots=" + secondRoots.size
+        )
 
         if (secondSent) {
+          logTelegramAutoSendPostcheck(2)
           Toast.makeText(this, "AI → TG 붙여넣기 완료: $mode + 전송", Toast.LENGTH_SHORT).show()
           onRoundTripTelegramSendSucceeded()
           hideTelegramKeyboardAfterSendSafely("secondSent")
         } else {
-          onRoundTripTelegramSendFailed("safeTelegramSendNotFound")
-          val debug = buildTelegramCopyDebugInfo(secondRoots)
-          copyToClipboard(debug)
-          Toast.makeText(
-            this,
-            "붙여넣기는 완료했지만 안전한 Telegram 전송 버튼을 찾지 못했습니다.",
-            Toast.LENGTH_SHORT
-          ).show()
+          Handler(Looper.getMainLooper()).postDelayed({
+            val thirdRoots = getTelegramRoots()
+            val thirdEdit =
+              findEditableNodeFromRoots(thirdRoots) ?: secondEdit
+
+            val thirdSent =
+              clickTelegramSendButtonSafely(
+                thirdRoots,
+                thirdEdit
+              )
+
+            appendDebugLog(
+              "GPT→TG",
+              "AUTO_SEND_TRY attempt=3 clicked=$thirdSent roots=" +
+                thirdRoots.size
+            )
+
+            if (thirdSent) {
+              logTelegramAutoSendPostcheck(3)
+              Toast.makeText(
+                this,
+                "AI → TG 붙여넣기 완료: $mode + 전송",
+                Toast.LENGTH_SHORT
+              ).show()
+              onRoundTripTelegramSendSucceeded()
+              hideTelegramKeyboardAfterSendSafely("thirdSent")
+            } else {
+              appendDebugLog(
+                "GPT→TG",
+                "AUTO_SEND_FAILED reason=noSafeButton attempts=3"
+              )
+              onRoundTripTelegramSendFailed("safeTelegramSendNotFound")
+              val debug = buildTelegramCopyDebugInfo(secondRoots)
+              copyToClipboard(debug)
+              Toast.makeText(
+                this,
+                "붙여넣기는 완료했지만 안전한 Telegram 전송 버튼을 찾지 못했습니다.",
+                Toast.LENGTH_SHORT
+              ).show()
+
+            }
+          }, 900L)
         }
       }, 350L)
     }, 450L)
@@ -1979,7 +3795,8 @@ override fun onServiceConnected() {
     mode: String,
     autoSend: Boolean,
     autoExchange: Boolean,
-    requestId: String = ""
+    requestId: String = "",
+    startAutoRunCycle: Boolean = false
   ) {
     val replacing = pendingGptToTelegram != null
     val requestedAt = System.currentTimeMillis()
@@ -1998,7 +3815,8 @@ override fun onServiceConnected() {
         autoSend = autoSend,
         createdAtMs = requestedAt,
         telegramFallbackAllowed = false,
-        relayRetryableFailureCount = 0
+        relayRetryableFailureCount = 0,
+        autoRun = startAutoRunCycle
       )
     )
     startRoundTripResumeLoop()
@@ -2095,12 +3913,35 @@ override fun onServiceConnected() {
     context: Context,
     gptOutputMode: String,
     autoSend: Boolean,
-    autoExchange: Boolean
+    autoExchange: Boolean,
+    expectedAutoRunDigest: String? = null,
+    startAutoRunCycle: Boolean = false
   ): Boolean {
     val roots = getAiRoots()
     val tgRoots = getTelegramRoots()
     val definitelyBusy = isGptDefinitelyBusyForReservation(roots)
     val bothRootsReady = roots.isNotEmpty() && tgRoots.isNotEmpty()
+
+    if (expectedAutoRunDigest != null) {
+      if (
+        gptOutputMode != "CODE" ||
+        !autoSend ||
+        !autoExchange ||
+        !bothRootsReady ||
+        definitelyBusy ||
+        !isAutoRunPairVisibleNow() ||
+        autoRunDispatchHistoryStatus(
+          expectedAutoRunDigest
+        ) != "ALREADY_ATTEMPTED"
+      ) {
+        appendDebugLog(
+          "AUTO_RUN",
+          "DISPATCH_REJECTED reason=reservationConditions"
+        )
+        return false
+      }
+    }
+
     val relayRequestId =
       if (
         ROUND_TRIP_REQUEST_ID_ENABLED &&
@@ -2121,7 +3962,8 @@ override fun onServiceConnected() {
         gptOutputMode,
         autoSend,
         autoExchange,
-        relayRequestId
+        relayRequestId,
+        startAutoRunCycle
       )
       true
     } else {
@@ -2135,11 +3977,25 @@ override fun onServiceConnected() {
           autoSend = autoSend,
           createdAtMs = createdAt,
           telegramFallbackAllowed = false,
-          relayRetryableFailureCount = 0
+          relayRetryableFailureCount = 0,
+          autoRun =
+            expectedAutoRunDigest != null ||
+              startAutoRunCycle
         )
       )
       scheduleRoundTripSendingWatchdog(createdAt)
-      val started = requestGptToTelegramNow(context, gptOutputMode, autoSend)
+      val started =
+        if (expectedAutoRunDigest != null) {
+          transferVerifiedAutoRunToTelegram(
+            expectedAutoRunDigest
+          )
+        } else {
+          requestGptToTelegramNow(
+            context,
+            gptOutputMode,
+            autoSend
+          )
+        }
       if (!started) onRoundTripTelegramSendFailed("immediateDispatchRejected")
       started
     }
@@ -2650,10 +4506,76 @@ override fun onServiceConnected() {
     }, "CopyBridgeRelayFetch").start()
   }
 
+  private fun shouldPauseAutoRunRoundTrip(
+    state: RoundTripState
+  ): Boolean {
+    if (!state.autoRun) return false
+
+    val visible = try {
+      isAutoRunPairVisibleNow()
+    } catch (_: Exception) {
+      false
+    }
+
+    val identity =
+      "${state.createdAtMs}|${state.requestId}"
+
+    val newKey =
+      "$identity|${if (visible) "VISIBLE" else "HIDDEN"}"
+
+    val previousKey = lastAutoRunPairVisibilityKey
+
+    if (previousKey != newKey) {
+      if (!visible) {
+        appendDebugLog(
+          "AUTO_RUN",
+          "ROUND_TRIP_PAUSED reason=pairNotVisible " +
+            "phase=${state.phase}"
+        )
+      } else if (previousKey == "$identity|HIDDEN") {
+        appendDebugLog(
+          "AUTO_RUN",
+          "ROUND_TRIP_RESUMED reason=pairVisible " +
+            "phase=${state.phase}"
+        )
+      }
+
+      lastAutoRunPairVisibilityKey = newKey
+    }
+
+    return !visible
+  }
+
+  private fun isCurrentAutoRunGptDeliverySession(
+    createdAtMs: Long,
+    requestId: String
+  ): Boolean {
+    if (
+      createdAtMs <= 0L ||
+      requestId.isBlank()
+    ) {
+      return false
+    }
+
+    val state = loadRoundTripState()
+
+    return (
+      state.autoRun &&
+        state.autoExchange &&
+        state.autoSend &&
+        state.phase == ROUND_TRIP_PHASE_GPT_DELIVERING &&
+        state.createdAtMs == createdAtMs &&
+        state.requestId == requestId
+    )
+  }
+
   private fun runRoundTripResumeTick() {
     val state = loadRoundTripState()
     if (state.phase == ROUND_TRIP_PHASE_IDLE || !state.autoExchange) {
       stopRoundTripResumeLoop()
+      return
+    }
+    if (shouldPauseAutoRunRoundTrip(state)) {
       return
     }
     val suppressTelegramCollector =
@@ -2688,6 +4610,9 @@ override fun onServiceConnected() {
         }
       }
       ROUND_TRIP_PHASE_GPT_DELIVERY_WAIT -> maybeDeliverCollectedRoundTripToGpt()
+      ROUND_TRIP_PHASE_GPT_DELIVERING -> {
+        resumePausedAutoRunGptDelivery()
+      }
     }
     maybeStartRoundTripRelayFetch(loadRoundTripState())
     maybeFinishTelegramCollectorFallback()
@@ -3065,10 +4990,13 @@ override fun onServiceConnected() {
 
   private fun processRoundTripTelegramFrame() {
     var state = loadRoundTripState()
+    if (!state.autoExchange) return
+    if (shouldPauseAutoRunRoundTrip(state)) {
+      return
+    }
     if (shouldSuppressRoundTripTelegramCollector(state)) {
       return
     }
-    if (!state.autoExchange) return
     if (
       state.phase != ROUND_TRIP_PHASE_AWAITING_JOB &&
       state.phase != ROUND_TRIP_PHASE_COLLECTING_FORWARD &&
@@ -3275,6 +5203,10 @@ override fun onServiceConnected() {
       return
     }
 
+    if (shouldPauseAutoRunRoundTrip(state)) {
+      return
+    }
+
     val aiRoots = getAiRoots()
 
     if (aiRoots.isEmpty()) return
@@ -3309,6 +5241,11 @@ override fun onServiceConnected() {
       state.phase != ROUND_TRIP_PHASE_GPT_DELIVERY_WAIT ||
       !state.autoExchange || state.gapSuspected || state.collected.size != 1
     ) return
+
+    if (shouldPauseAutoRunRoundTrip(state)) {
+      return
+    }
+
     val text = state.collected.joinToString("\n\n").trim()
     if (text.isBlank()) {
       saveRoundTripState(state.copy(phase = ROUND_TRIP_PHASE_AMBIGUOUS))
@@ -3334,18 +5271,56 @@ override fun onServiceConnected() {
       autoSend = true,
       selectedTexts = listOf(text),
       onSendResult = { result ->
-        appendDebugLog(
-          "ROUND_TRIP",
-          "GPT_DELIVERY_RESULT source=$deliverySource " +
-            "result=$result"
-        )
+        val current = loadRoundTripState()
 
-        if (result == TgToGptSendResult.VERIFIED) {
-          clearRoundTripState("roundTripDelivered")
+        val sameSession =
+          !state.autoRun ||
+            (
+              current.autoRun &&
+                current.phase ==
+                  ROUND_TRIP_PHASE_GPT_DELIVERING &&
+                current.createdAtMs == state.createdAtMs &&
+                current.requestId == state.requestId
+            )
+
+        if (!sameSession) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "GPT_REPORT_RESULT_IGNORED reason=staleSession"
+          )
         } else {
-          saveRoundTripState(loadRoundTripState().copy(phase = ROUND_TRIP_PHASE_AMBIGUOUS))
+          appendDebugLog(
+            "ROUND_TRIP",
+            "GPT_DELIVERY_RESULT source=$deliverySource " +
+              "result=$result"
+          )
+
+          if (result == TgToGptSendResult.VERIFIED) {
+            clearRoundTripState("roundTripDelivered")
+            if (isAutoRunCycleArmed()) {
+              resumeAutoRunDetectionAfterReport()
+            }
+          } else {
+            saveRoundTripState(
+              loadRoundTripState().copy(
+                phase = ROUND_TRIP_PHASE_AMBIGUOUS
+              )
+            )
+          }
         }
-      }
+      },
+      autoRunDeliveryCreatedAtMs =
+        if (state.autoRun) {
+          state.createdAtMs
+        } else {
+          null
+        },
+      autoRunDeliveryRequestId =
+        if (state.autoRun) {
+          state.requestId
+        } else {
+          null
+        }
     )
   }
 
@@ -4683,6 +6658,160 @@ override fun onServiceConnected() {
     return null
   }
 
+  private fun isValidAutoRunBody(
+    body: String
+  ): Boolean {
+    val lines = body
+      .lineSequence()
+      .map { it.trim() }
+      .filter { it.isNotEmpty() }
+      .toList()
+
+    return (
+      lines.firstOrNull() == "/run" &&
+        lines.lastOrNull() == "실행해"
+    )
+  }
+
+  private fun extractAutoRunCandidateBody(
+    roots: List<AccessibilityNodeInfo>
+  ): String? {
+    val direct = try {
+      extractGptCodeBodyDirectly(roots)?.trim()
+    } catch (_: Exception) {
+      null
+    }
+
+    fun accepted(value: String?): String? {
+      val text = value?.trim() ?: return null
+
+      if (!isValidAutoRunBody(text)) return null
+
+      if (
+        isAutoRunCycleScanning() &&
+        autoRunCycleBaselineBody?.trim() == text
+      ) return null
+
+      return text
+    }
+
+    accepted(direct)?.let { return it }
+
+    val candidates =
+      mutableListOf<CopyButtonCandidate>()
+
+    try {
+      roots.forEach {
+        collectGptCopyButtonCandidates(it, candidates)
+      }
+    } catch (_: Exception) {
+      return null
+    }
+
+    val selected =
+      findBestGptCopyButtonForPaste(
+        "CODE",
+        candidates
+      ) ?: return null
+
+    if (!selected.isCodeCopy) return null
+
+    var ancestor = try {
+      selected.node.parent
+    } catch (_: Exception) {
+      null
+    }
+
+    for (hop in 1..12) {
+      val container = ancestor ?: return null
+
+      val nestedCopies =
+        mutableListOf<CopyButtonCandidate>()
+
+      try {
+        collectGptCopyButtonCandidates(
+          container,
+          nestedCopies
+        )
+      } catch (_: Exception) {
+        return null
+      }
+
+      if (
+        nestedCopies.count { it.isCodeCopy } == 1
+      ) {
+        val parts = mutableListOf<String>()
+        val visited = intArrayOf(0)
+
+        fun visit(node: AccessibilityNodeInfo?) {
+          if (node == null || visited[0] >= 320) {
+            return
+          }
+
+          visited[0]++
+
+          val value = try {
+            node.text?.toString().orEmpty()
+          } catch (_: Exception) {
+            ""
+          }
+
+          val childCount = try {
+            node.childCount
+          } catch (_: Exception) {
+            return
+          }
+
+          if (
+            value.isNotBlank() &&
+            childCount == 0 &&
+            node !== selected.node
+          ) {
+            val trimmed = value.trim()
+            val lower = trimmed.lowercase()
+
+            if (
+              lower !in setOf(
+                "코드 복사",
+                "copy code",
+                "복사",
+                "copy"
+              )
+            ) {
+              parts.add(value)
+            }
+          }
+
+          for (index in 0 until childCount) {
+            visit(
+              try {
+                node.getChild(index)
+              } catch (_: Exception) {
+                null
+              }
+            )
+          }
+        }
+
+        visit(container)
+
+        if (visited[0] < 320) {
+          val body = parts.joinToString("\n").trim()
+
+          accepted(body)?.let { return it }
+        }
+      }
+
+      ancestor = try {
+        container.parent
+      } catch (_: Exception) {
+        null
+      }
+    }
+
+    return null
+  }
+
   private fun clickExactGptCopyCandidate(
     candidate: CopyButtonCandidate
   ): Boolean {
@@ -5552,29 +7681,57 @@ override fun onServiceConnected() {
         return false
       }
 
-      val refreshedEdit =
-        findEditableNodeFromRoots(
-          getTelegramRoots()
-        )
+      val expectedCode =
+        codeText.replace("\r\n", "\n").trimEnd()
 
-      val confirmed =
-        refreshedEdit?.text
-          ?.toString() == codeText
+      var matchedEdit: AccessibilityNodeInfo? = null
+      var observedLength = -1
+      var editCount = 0
+
+      for (attempt in 1..4) {
+        if (attempt > 1) {
+          android.os.SystemClock.sleep(200L)
+        }
+
+        val edits =
+          mutableListOf<AccessibilityNodeInfo>()
+
+        getTelegramRoots().forEach { root ->
+          collectEditableNodes(root, edits)
+        }
+
+        editCount = edits.size
+        observedLength = edits.maxOfOrNull {
+          it.text?.toString()?.length ?: -1
+        } ?: -1
+
+        matchedEdit = edits.firstOrNull { node ->
+          node.isVisibleToUser &&
+            isTelegramPackage(
+              node.packageName?.toString().orEmpty()
+            ) &&
+            node.text?.toString()
+              ?.replace("\r\n", "\n")
+              ?.trimEnd() == expectedCode
+        }
+
+        if (matchedEdit != null) break
+      }
 
       appendDebugLog(
         "GPT→TG",
-        "CODE_DIRECT_INPUT " +
-          "setOk=$setOk confirmed=$confirmed"
+        "CODE_DIRECT_INPUT setOk=$setOk " +
+          "confirmed=${matchedEdit != null} " +
+          "expectedLength=${codeText.length} " +
+          "observedLength=$observedLength edits=$editCount"
       )
 
-      if (!confirmed || refreshedEdit == null) {
-        return false
-      }
+      val verifiedEdit = matchedEdit ?: return false
 
       if (autoSend) {
         scheduleAutoSendAfterPaste(
           "GPT→TG",
-          refreshedEdit
+          verifiedEdit
         )
       }
 
@@ -6652,7 +8809,9 @@ override fun onServiceConnected() {
     copyMode: String,
     autoSend: Boolean,
     selectedTexts: List<String>,
-    onSendResult: ((TgToGptSendResult) -> Unit)? = null
+    onSendResult: ((TgToGptSendResult) -> Unit)? = null,
+    autoRunDeliveryCreatedAtMs: Long? = null,
+    autoRunDeliveryRequestId: String? = null
   ): Boolean {
     val textToSend = selectedTexts.joinToString("\n")
     appendDebugLog(
@@ -6719,6 +8878,43 @@ override fun onServiceConnected() {
     }
 
     Handler(Looper.getMainLooper()).postDelayed({
+      if (autoRunDeliveryCreatedAtMs != null) {
+        val requestId =
+          autoRunDeliveryRequestId.orEmpty()
+
+        if (
+          !isCurrentAutoRunGptDeliverySession(
+            autoRunDeliveryCreatedAtMs,
+            requestId
+          )
+        ) {
+          appendDebugLog(
+            "AUTO_RUN",
+            "GPT_REPORT_SEND_BLOCKED reason=staleSession"
+          )
+          return@postDelayed
+        }
+
+        val currentState = loadRoundTripState()
+
+        if (shouldPauseAutoRunRoundTrip(currentState)) {
+          pendingAutoRunGptDelivery =
+            PendingAutoRunGptDelivery(
+              expectedText = textToSend,
+              createdAtMs = autoRunDeliveryCreatedAtMs,
+              requestId = requestId,
+              onSendResult = onSendResult
+            )
+
+          appendDebugLog(
+            "AUTO_RUN",
+            "GPT_REPORT_SEND_HELD stage=afterInput"
+          )
+
+          return@postDelayed
+        }
+      }
+
       val result = sendChatGptForTgToGpt(textToSend)
       when (result) {
         TgToGptSendResult.VERIFIED -> {
@@ -6748,11 +8944,119 @@ override fun onServiceConnected() {
     return true
   }
 
+  private fun resumePausedAutoRunGptDelivery() {
+    val pending =
+      pendingAutoRunGptDelivery ?: return
+
+    if (
+      !isCurrentAutoRunGptDeliverySession(
+        pending.createdAtMs,
+        pending.requestId
+      )
+    ) {
+      pendingAutoRunGptDelivery = null
+
+      appendDebugLog(
+        "AUTO_RUN",
+        "GPT_REPORT_RESUME_BLOCKED reason=staleSession"
+      )
+      return
+    }
+
+    val state = loadRoundTripState()
+
+    if (shouldPauseAutoRunRoundTrip(state)) {
+      return
+    }
+
+    val aiRoots = getAiRoots()
+
+    if (aiRoots.isEmpty()) return
+
+    if (
+      lastBridgeMonitorGptBusy == true ||
+      hasExactShortGptBusyNodeForDecision(aiRoots)
+    ) {
+      return
+    }
+
+    val edit = try {
+      findAiEditableWithRetryForTgToGpt(
+        aiRoots
+      ).first
+    } catch (_: Exception) {
+      null
+    } ?: return
+
+    val currentText = try {
+      edit.refresh()
+      edit.text?.toString().orEmpty()
+    } catch (_: Exception) {
+      ""
+    }
+
+    if (currentText != pending.expectedText) {
+      pendingAutoRunGptDelivery = null
+
+      appendDebugLog(
+        "AUTO_RUN",
+        "GPT_REPORT_RESUME_BLOCKED reason=inputChanged"
+      )
+
+      pending.onSendResult?.invoke(
+        TgToGptSendResult.FAILED
+      )
+      return
+    }
+
+    if (
+      !isCurrentAutoRunGptDeliverySession(
+        pending.createdAtMs,
+        pending.requestId
+      )
+    ) {
+      pendingAutoRunGptDelivery = null
+      return
+    }
+
+    if (
+      shouldPauseAutoRunRoundTrip(
+        loadRoundTripState()
+      )
+    ) {
+      return
+    }
+
+    pendingAutoRunGptDelivery = null
+
+    appendDebugLog(
+      "AUTO_RUN",
+      "GPT_REPORT_SEND_RESUMED"
+    )
+
+    val result = try {
+      sendChatGptForTgToGpt(
+        pending.expectedText
+      )
+    } catch (_: Exception) {
+      TgToGptSendResult.FAILED
+    }
+
+    pending.onSendResult?.invoke(result)
+  }
+
   companion object {
     private const val TAG = "CopyBridgeA11y"
+    private const val AUTO_RUN_DISPATCH_PREFS =
+      "copybridge_auto_run_dispatch"
+    private const val AUTO_RUN_ATTEMPT_HISTORY_KEY =
+      "attempted_digests_json"
+    private const val AUTO_RUN_ATTEMPT_HISTORY_LIMIT = 256
+    private val AUTO_RUN_DIGEST_REGEX =
+      Regex("^[0-9a-f]{64}$")
     private const val DEBUG_LOG_PREFS_NAME = "copybridge_debug_logs"
     private const val DEBUG_LOG_KEY = "logs"
-    private const val MAX_DEBUG_LOG_ENTRIES = 150
+    private const val MAX_DEBUG_LOG_ENTRIES = 1000
     private const val MAX_COPY_LINES = 80
     private const val MAX_COPY_CHARS = 50000
     private const val MAX_SINGLE_LINE_LENGTH = 600
@@ -6805,6 +9109,8 @@ override fun onServiceConnected() {
       "tg_fallback_allowed"
     private const val ROUND_TRIP_KEY_RELAY_RETRYABLE_FAILURE_COUNT =
       "relay_retryable_failure_count"
+    private const val ROUND_TRIP_KEY_AUTO_RUN =
+      "auto_run_origin"
     private const val GPT_TO_TG_RESERVATION_MAX_AGE_MS = 12 * 60 * 60 * 1000L
     private const val ROUND_TRIP_RELAY_POLL_INTERVAL_MS =
       10_000L
@@ -7286,6 +9592,29 @@ if (textToSend.isBlank()) {
         Toast.makeText(context, "CopyBridge 접근성 권한을 먼저 켜주세요.", Toast.LENGTH_SHORT).show()
         return false
       }
+
+      val prefs = context.getSharedPreferences(
+        "copybridge_floating_widget",
+        Context.MODE_PRIVATE
+      )
+
+      if (
+        prefs.getBoolean("auto_run_cycle_armed", false)
+      ) {
+        return service.stopAutoRunCycleFromWidget()
+      }
+
+      if (
+        prefs.getBoolean("auto_run_monitor_enabled", false)
+      ) {
+        return service.startAutoRunCycleFromWidget(
+          context,
+          gptOutputMode,
+          autoSend,
+          autoExchange
+        )
+      }
+
       return when (service.loadRoundTripState().phase) {
         ROUND_TRIP_PHASE_IDLE -> service.requestGptToTelegramWithReservation(
           context,
@@ -7309,6 +9638,24 @@ if (textToSend.isBlank()) {
         }
         else -> false
       }
+    }
+
+    fun stopAutoRunCycleFromWidget(
+      context: Context
+    ): Boolean {
+      val service = activeService
+
+      if (service != null) {
+        return service.stopAutoRunCycleFromWidget()
+      }
+
+      return context.getSharedPreferences(
+        "copybridge_floating_widget",
+        Context.MODE_PRIVATE
+      ).edit()
+        .putBoolean("auto_run_cycle_armed", false)
+        .putBoolean("auto_run_cycle_scanning", false)
+        .commit()
     }
 
     fun requestGptCodeToTelegram(context: Context, autoSend: Boolean): Boolean =
