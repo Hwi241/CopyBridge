@@ -138,6 +138,11 @@ class FloatingWidgetService : Service() {
   private var widgetOpacity = 1f
   private var collapsedOpacity = 0.85f
  private var lastBridgePairVisibleForAutoCollapse: Boolean? = null
+  private var lastPanelAutoHide: Boolean? = null
+
+  private fun isPanelAutoHideEnabled(): Boolean =
+    preferences?.getBoolean("panel_auto_hide", true) ?: true
+
   private var bridgeVisibilityMonitorRunning = false
   private val bridgeVisibilityHandler = Handler(Looper.getMainLooper())
   private val bridgeVisibilityMonitorRunnable = object : Runnable {
@@ -710,6 +715,10 @@ class FloatingWidgetService : Service() {
       return
     }
 
+    val bridgePairVisible =
+      !isPanelAutoHideEnabled() ||
+        CopyBridgeAccessibilityService.hasTelegramAndGptRootsForBridgeNow()
+
     val contentView = createWidgetView()
     val widgetView =
       if (activeDisplayId != Display.DEFAULT_DISPLAY) {
@@ -741,12 +750,24 @@ class FloatingWidgetService : Service() {
       y = getSavedWidgetY()
     }
 
+    if (!bridgePairVisible) {
+      params.flags = params.flags or
+        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+      params.alpha = 0f
+      widgetView.visibility = View.GONE
+    } else {
+      params.alpha = 1f
+      widgetView.visibility = View.VISIBLE
+    }
+
     layoutParams = params
     floatingView = widgetView
 
     try {
       windowManager?.addView(widgetView, params)
-      Toast.makeText(this, "CopyBridge 위젯을 시작했습니다.", Toast.LENGTH_SHORT).show()
+      if (bridgePairVisible) {
+        Toast.makeText(this, "CopyBridge 위젯을 시작했습니다.", Toast.LENGTH_SHORT).show()
+      }
       startBridgeVisibilityAutoCollapseMonitor()
       startDeepSeekBalanceAutoRefresh()
     } catch (error: Exception) {
@@ -1329,9 +1350,16 @@ class FloatingWidgetService : Service() {
 
  
  fun handleHardwareKeyboardShortcutAction(action: String): Boolean {
+  if (
+    isPanelAutoHideEnabled() &&
+    !CopyBridgeAccessibilityService.hasTelegramAndGptRootsForBridgeNow()
+  ) {
+    return false
+  }
+
   val allVisiblePanelsCollapsed =
     listOf(phonePanel, dexPanel)
-      .filter { it.floatingView != null }
+      .filter { it.floatingView?.visibility == View.VISIBLE }
       .all { it.isCollapsed }
   if (allVisiblePanelsCollapsed) {
    appendDebugLog("SHORTCUT", "ignored hardware shortcut while collapsed action=$action")
@@ -1455,58 +1483,101 @@ class FloatingWidgetService : Service() {
     )
   }
 
-  private fun runBridgeVisibilityAutoCollapseTick() {
- val bothVisible = CopyBridgeAccessibilityService.hasTelegramAndGptRootsForBridgeNow()
- val previousVisible = lastBridgePairVisibleForAutoCollapse
+  private fun applyBridgePanelVisibility(
+    panel: PanelSurface,
+    visible: Boolean
+  ) {
+    val view = panel.floatingView ?: return
+    val params = panel.layoutParams ?: return
+    val manager = panel.windowManager ?: return
 
- if (previousVisible == null) {
- lastBridgePairVisibleForAutoCollapse = bothVisible
- appendDebugLog(
- "WIDGET",
- "BRIDGE_VISIBILITY_INITIAL_STATE_ONLY current=$bothVisible collapsed=$isCollapsed"
- )
- return
- }
+    val touchFlag =
+      WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
 
- if (bothVisible == previousVisible) {
- return
- }
+    val targetFlags = if (visible) {
+      params.flags and touchFlag.inv()
+    } else {
+      params.flags or touchFlag
+    }
 
- lastBridgePairVisibleForAutoCollapse = bothVisible
+    val targetAlpha = if (visible) 1f else 0f
+    val targetVisibility =
+      if (visible) View.VISIBLE else View.GONE
 
- appendDebugLog(
- "WIDGET",
- "BRIDGE_VISIBILITY_EDGE_CHANGE_ONCE previous=$previousVisible current=$bothVisible collapsed=$isCollapsed"
- )
+    if (
+      params.flags == targetFlags &&
+      params.alpha == targetAlpha &&
+      view.visibility == targetVisibility
+    ) {
+      return
+    }
 
- listOf(phonePanel, dexPanel).forEach { panel ->
-  if (panel.floatingView == null) return@forEach
-  withPanel(panel) {
- if (bothVisible) {
- if (isCollapsed) {
- appendDebugLog(
- "WIDGET",
- "BRIDGE_VISIBILITY_ENTER_DUAL_RESTORE_ONCE"
- )
- isCollapsed = false
- saveWidgetPreferences()
- refreshWidgetAtSamePosition()
- }
- return@withPanel
- }
+    val previousFlags = params.flags
+    val previousAlpha = params.alpha
 
- if (!isCollapsed) {
- appendDebugLog(
- "WIDGET",
- "BRIDGE_VISIBILITY_EXIT_DUAL_COLLAPSE_ONCE"
- )
- isCollapsed = true
- saveWidgetPreferences()
- refreshWidgetAtSamePosition()
- }
+    if (!visible) {
+      view.visibility = View.GONE
+    }
+
+    params.flags = targetFlags
+    params.alpha = targetAlpha
+
+    try {
+      manager.updateViewLayout(view, params)
+      view.visibility = targetVisibility
+    } catch (error: Exception) {
+      params.flags = previousFlags
+      params.alpha = previousAlpha
+      view.visibility = View.GONE
+
+      appendDebugLog(
+        "WIDGET",
+        "BRIDGE_PANEL_VISIBILITY_FAILED panel=${panel.name} error=${error.javaClass.simpleName}"
+      )
+    }
   }
- }
- }
+
+  private fun runBridgeVisibilityAutoCollapseTick() {
+    val bothVisible =
+      CopyBridgeAccessibilityService.hasTelegramAndGptRootsForBridgeNow()
+    val autoHide = isPanelAutoHideEnabled()
+    val previousVisible = lastBridgePairVisibleForAutoCollapse
+    val previousAutoHide = lastPanelAutoHide
+    val modeChanged =
+      previousAutoHide != null && previousAutoHide != autoHide
+    val visibilityChanged =
+      previousVisible != null && previousVisible != bothVisible
+
+    lastBridgePairVisibleForAutoCollapse = bothVisible
+    lastPanelAutoHide = autoHide
+
+    if (previousVisible != bothVisible || previousAutoHide != autoHide) {
+      appendDebugLog(
+        "WIDGET",
+        "BRIDGE_PANEL_VISIBILITY visible=$bothVisible autoHide=$autoHide"
+      )
+    }
+
+    listOf(phonePanel, dexPanel).forEach { panel ->
+      if (panel.floatingView == null) return@forEach
+
+      val targetCollapsed: Boolean? = when {
+        autoHide && bothVisible && previousVisible != true -> false
+        !autoHide && (modeChanged || visibilityChanged) -> !bothVisible
+        else -> null
+      }
+
+      if (targetCollapsed != null && panel.isCollapsed != targetCollapsed) {
+        withPanel(panel) {
+          isCollapsed = targetCollapsed
+          saveWidgetPreferences()
+          refreshWidgetAtSamePosition()
+        }
+      } else {
+        applyBridgePanelVisibility(panel, !autoHide || bothVisible)
+      }
+    }
+  }
 
   private fun refreshWidgetAtSamePosition() {
     val previousDisplayId = activeDisplayId

@@ -469,11 +469,25 @@ selected.joinToString("\n---\n")
       val widgetOpacity = sanitizeOpacity(prefs.getFloat("widget_opacity", OPACITY_DEFAULT_WIDGET).toDouble())
       val collapsedOpacity = sanitizeOpacity(prefs.getFloat("collapsed_opacity", OPACITY_DEFAULT_COLLAPSED).toDouble())
       val map = Arguments.createMap()
+      map.putBoolean("panelAutoHide", prefs.getBoolean("panel_auto_hide", true))
       map.putDouble("widgetOpacity", widgetOpacity.toDouble())
       map.putDouble("collapsedOpacity", collapsedOpacity.toDouble())
       promise.resolve(map)
     } catch (error: Exception) {
       promise.reject("GET_OPACITY_FAILED", error)
+    }
+  }
+
+  @ReactMethod
+  fun setPanelAutoHide(enabled: Boolean, promise: Promise) {
+    try {
+      val prefs = reactContext.getSharedPreferences(
+        "copybridge_floating_widget", Context.MODE_PRIVATE
+      )
+      prefs.edit().putBoolean("panel_auto_hide", enabled).apply()
+      promise.resolve(enabled)
+    } catch (error: Exception) {
+      promise.reject("SET_PANEL_AUTO_HIDE_FAILED", error)
     }
   }
 

@@ -7,6 +7,7 @@ import {
   SafeAreaView,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   TextInput,
   TouchableOpacity,
@@ -55,6 +56,7 @@ export default function App() {
   const [panelDisplayMode, setPanelDisplayMode] =
     useState('PHONE');
   const [dexPanelScale, setDexPanelScale] = useState(50);
+  const [panelAutoHide, setPanelAutoHide] = useState(true);
   const [widgetOpacity, setWidgetOpacity] = useState(1);
   const [collapsedOpacity, setCollapsedOpacity] = useState(0.85);
   const [widgetOpacityTrackWidth, setWidgetOpacityTrackWidth] = useState(1);
@@ -205,6 +207,9 @@ export default function App() {
     if (Platform.OS !== 'android' || !nativeModule || typeof nativeModule.getOpacitySettings !== 'function') return;
     try {
       const settings = await nativeModule.getOpacitySettings();
+      if (typeof settings?.panelAutoHide === 'boolean') {
+        setPanelAutoHide(settings.panelAutoHide);
+      }
       if (settings && typeof settings.widgetOpacity === 'number') setWidgetOpacity(settings.widgetOpacity);
       if (settings && typeof settings.collapsedOpacity === 'number') setCollapsedOpacity(settings.collapsedOpacity);
     } catch (error) {}
@@ -573,6 +578,15 @@ const loadKeyboardShortcutSettings = useCallback(async () => {
         '설정 실패',
         '패널 표시 모드를 저장하지 못했습니다.'
       );
+    }
+  };
+
+  const changePanelAutoHide = async (value) => {
+    try {
+      const saved = await getNativeModule().setPanelAutoHide(value);
+      setPanelAutoHide(saved);
+    } catch (error) {
+      Alert.alert('설정 실패', '패널 자동 숨김 설정을 저장하지 못했습니다.');
     }
   };
 
@@ -1242,6 +1256,25 @@ const loadKeyboardShortcutSettings = useCallback(async () => {
                 </TouchableOpacity>
               );
             })}
+          </View>
+        </View>
+
+        <View style={styles.opacityCard}>
+          <View style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+          }}>
+            <View style={{flex: 1, marginRight: 12}}>
+              <Text style={styles.sectionTitle}>패널 자동 숨김</Text>
+              <Text style={styles.opacityDescription}>
+                GPT와 Telegram이 동시에 표시될 때만 패널을 표시합니다.
+              </Text>
+            </View>
+            <Switch
+              value={panelAutoHide}
+              onValueChange={changePanelAutoHide}
+            />
           </View>
         </View>
 
